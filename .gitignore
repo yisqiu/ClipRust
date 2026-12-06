@@ -1,3 +1,4 @@
 /target/
 /dist/
 *.sqlite3*
+/assets/old-icon/
