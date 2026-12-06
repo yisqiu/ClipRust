@@ -1,19 +1,22 @@
 use crate::config::{Config, Store, Window};
+use crate::monitor::Monitor;
 use eframe::egui::{CentralPanel, Context};
 
 pub struct MainView {
     store: Store,
     config: Config,
     current_window: Window,
+    _monitor: Option<Monitor>,
 }
 
 impl MainView {
-    pub fn new(store: Store, config: Config) -> Self {
+    pub fn new(store: Store, config: Config, monitor: Option<Monitor>) -> Self {
         let current_window = config.window;
         Self {
             store,
             config,
             current_window,
+            _monitor: monitor,
         }
     }
 }

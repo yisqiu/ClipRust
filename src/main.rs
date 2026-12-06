@@ -3,6 +3,7 @@
 mod config;
 pub mod db;
 mod instance;
+mod monitor;
 mod theme;
 mod ui;
 
@@ -57,7 +58,9 @@ fn run() -> config::Result<()> {
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx, config.theme);
-            Ok(Box::new(ui::MainView::new(store, config)))
+            let monitor = monitor::Monitor::start(&config, cc.egui_ctx.clone())
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            Ok(Box::new(ui::MainView::new(store, config, monitor)))
         }),
     )?;
     Ok(())
