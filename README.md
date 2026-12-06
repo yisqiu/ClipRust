@@ -1,0 +1,52 @@
+# ClipRust
+
+ClipRust 是 Windows 本地纯文本剪贴板历史工具。它在运行期间监听复制事件，将历史保存在本机 SQLite，支持关键词搜索、收藏和置顶。默认深色、简洁单行列表。
+
+## 使用
+
+- 在 Windows x64 运行 `ClipRust.exe`，默认按 `Ctrl+Shift+X` 唤出。保留了自定义快捷键的旧配置仍使用原来的组合键。
+- 窗口优先显示在文本插入光标下方；取不到可信的光标坐标时，从鼠标指针位置打开。靠近边缘时留在所在显示器的工作区内。
+- 单击条目正文，或用上下键选择后按 `Enter`，即可自动粘贴；关闭自动粘贴时只复制。系统拒绝回切或发送按键时，可以手动按 `Ctrl+V`。
+- `Ctrl+F` 聚焦搜索，`Ctrl+D` 收藏，`Ctrl+P` 置顶，`Delete` 删除，`Esc` 隐藏。
+- 底部齿轮打开设置。默认隐藏系统标题栏，可以在「显示标题栏」选项中切换。托盘可显示窗口、暂停或恢复监听、打开设置和退出。
+
+## 本地文件
+
+- 配置：`%APPDATA%\ClipRust\config.toml`
+- 日志：`%APPDATA%\ClipRust\cliprust.log.*`
+- 数据库：默认 `%LOCALAPPDATA%\ClipRust\clipboard.sqlite3`
+
+配置损坏时会备份原文件并启用默认配置。通过设置修改存储位置时会复制和校验数据库，保留原文件；若目标目录已有数据库，应用会提示并保留原配置。历史只存本机，无需账号，默认数据库为未加密的 SQLite 文件。请在复制不想留存的内容前暂停监听。应用会尊重来源程序发布的 Windows 剪贴板排除标记；没有标记的应用仍可能复制敏感文本。
+
+## 配置项
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `storage_dir` | `%LOCALAPPDATA%\ClipRust` | 数据库绝对目录 |
+| `listen_enabled` | `true` | 监听文本复制 |
+| `retention_days` | `30` | 保留 1–3650 天 |
+| `max_items` | `5000` | 100–100000 条；收藏和置顶记录优先保留 |
+| `max_text_kb` | `1024` | 1–10240 KB，超过限制的文本跳过 |
+| `ignore_blank` | `true` | 忽略纯空白 |
+| `autostart` | `false` | 开机登录后运行；在设置页保存以更新 Windows 自启项 |
+| `auto_paste` | `true` | 选择后自动粘贴 |
+| `hotkey` | `Ctrl+Shift+X` | 允许 Alt、Ctrl、Shift、Win 组合修饰键，搭配 A–Z、0–9 或 F1–F24；实际注册受系统和其他程序占用限制 |
+| `theme` | `dark` | `dark` / `light` |
+| `language` | `zh-CN` | `zh-CN` / `en` |
+| `hide_on_blur` | `true` | 主窗口失焦时隐藏 |
+| `show_title_bar` | `false` | 使用系统标题栏 |
+| `window` | 480 × 560 | 自动记录普通窗口的尺寸和坐标；宽 320–3840，高 300–2160，坐标可省略 |
+
+清理在启动时和之后每小时运行。收藏和置顶记录不受自动清理影响。剪贴板通知提供的是当时可读取的内容；源程序无间隔地持续覆盖时，某些中间值可能来不及读取。支持纯文本，图片和文件尚未纳入历史。
+
+## 构建
+
+在 Windows x64 安装 Rust MSVC 工具链与 Windows SDK 后运行：
+
+```powershell
+cargo test --locked
+cargo clippy --locked -- -D warnings
+cargo build --release --locked
+```
+
+可执行文件位于 `target/release/cliprust.exe`。程序使用 DirectX 12 渲染，SQLite 随程序构建。文本光标分层定位参考 [WinShun TextCaret](https://github.com/LingCore/WinShun/blob/23241fdfa6e6943f3c851322af8585f1f64bf560/src/app/platform/TextCaret.cpp) 的实现思路。

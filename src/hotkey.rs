@@ -93,7 +93,7 @@ impl Hotkeys {
                         }
                         WM_HOTKEY if current.is_some_and(|(_, id)| id == msg.wParam as i32) => {
                             let _ = activations.send(paste::previous_window());
-                            instance::reveal_own_window();
+                            instance::summon_own_window();
                             ctx.request_repaint();
                         }
                         _ => {}

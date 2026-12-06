@@ -1,5 +1,5 @@
 use crate::{
-    instance::TITLE,
+    instance,
     monitor::{Clipboard, OWN_WRITE_FORMAT, UNICODE_TEXT, register_format},
 };
 use std::{
@@ -126,7 +126,7 @@ pub fn paste_to(target: Option<Target>) -> bool {
     let Some(target) = target else { return false };
     let original_pid = target.pid;
     let target = target.window as HWND;
-    let ours = unsafe { FindWindowW(null(), wide(TITLE).as_ptr()) };
+    let ours = instance::own_window();
     let mut target_pid = 0;
     unsafe {
         GetWindowThreadProcessId(target, &mut target_pid);
@@ -149,6 +149,15 @@ pub fn paste_to(target: Option<Target>) -> bool {
         thread::sleep(Duration::from_millis(10));
     }
     if unsafe { GetForegroundWindow() } != target {
+        unsafe {
+            ShowWindow(ours, SW_SHOW);
+        }
+        return false;
+    }
+    // Browser controls may receive their focus restoration after the top-level HWND activates.
+    thread::sleep(Duration::from_millis(75));
+    if unsafe { GetForegroundWindow() } != target {
+        tracing::warn!(target_pid, "auto-paste canceled after a foreground change");
         unsafe {
             ShowWindow(ours, SW_SHOW);
         }

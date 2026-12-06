@@ -256,6 +256,12 @@ impl Draft {
                             .min_col_width(113.0)
                             .spacing([12.0, 4.0])
                             .show(ui, |ui| {
+                                toggle(
+                                    ui,
+                                    tr("显示标题栏", "Show title bar"),
+                                    &mut self.config.show_title_bar,
+                                    zh,
+                                );
                                 ui.label(tr("主题模式", "Theme"));
                                 ui.horizontal(|ui| {
                                     ui.selectable_value(

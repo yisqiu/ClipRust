@@ -1,4 +1,6 @@
 use super::settings::{Decision, Draft};
+use crate::runtime::{RunningConfig, SharedConfig};
+use crate::tray::{Action as TrayAction, Tray};
 use crate::{
     config::{Config, Language, Store, Window},
     db::{CleanupWorker, Clip, Database, Filter},
@@ -43,14 +45,17 @@ enum RowAction {
 }
 
 pub struct MainView {
-    store: Store,
+    running: SharedConfig,
     config: Config,
     current_window: Window,
-    monitor: Option<Monitor>,
+
     cleanup: Option<CleanupWorker>,
     hotkeys: Option<Hotkeys>,
     shortcut: Option<Shortcut>,
     settings: Option<Draft>,
+    tray: Option<Tray>,
+    was_focused: bool,
+    frame_installed: bool,
     db: Database,
     version: i64,
     next_check: Instant,
@@ -63,6 +68,7 @@ pub struct MainView {
     visible: Range<usize>,
     scroll_next: Option<f32>,
     target: Option<paste::Target>,
+    target_locked: bool,
     status: Option<String>,
 }
 
@@ -76,14 +82,16 @@ impl MainView {
     ) -> Self {
         let current_window = config.window;
         let mut view = Self {
-            store,
+            running: RunningConfig::new(store, config.clone(), monitor),
             config,
             current_window,
-            monitor,
             cleanup: None,
             hotkeys: None,
             shortcut: None,
             settings: None,
+            tray: None,
+            was_focused: false,
+            frame_installed: false,
             db,
             version: 0,
             next_check: Instant::now(),
@@ -96,6 +104,7 @@ impl MainView {
             visible: 0..0,
             scroll_next: None,
             target,
+            target_locked: false,
             status: None,
         };
         view.refresh(false);
@@ -120,7 +129,52 @@ impl MainView {
             }
         }
         self.hotkeys = Some(hotkeys);
+        self.tray = Some(Tray::start(
+            &self.config,
+            ctx.clone(),
+            self.running.clone(),
+        )?);
         Ok(())
+    }
+
+    fn tray_actions(&mut self, ctx: &Context) {
+        let actions = self.tray.as_ref().map(Tray::actions).unwrap_or_default();
+        for action in actions {
+            match action {
+                TrayAction::Show(target) => {
+                    self.target_locked = target.is_some();
+                    if target.is_some() {
+                        self.target = target;
+                    }
+                    self.focus_search(ctx);
+                }
+                TrayAction::Settings => {
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    self.open_settings();
+                }
+                TrayAction::MonitorChanged(listening) => {
+                    self.config.listen_enabled = listening;
+                    if let Some(draft) = &mut self.settings {
+                        draft.config.listen_enabled = listening;
+                    }
+                }
+                TrayAction::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
+            }
+        }
+    }
+
+    fn focus_search(&self, ctx: &Context) {
+        // Win32 shows the HWND immediately; keep winit's visibility state in sync.
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.memory_mut(|mem| mem.request_focus(Id::new(SEARCH)));
+    }
+
+    fn handle_blur(&mut self, ctx: &Context) {
+        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
+        if self.was_focused && !focused && self.config.hide_on_blur && self.settings.is_none() {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+        self.was_focused = focused;
     }
 
     fn open_settings(&mut self) {
@@ -134,7 +188,12 @@ impl MainView {
         match draft.render(ctx, self.config.language) {
             Some(Decision::Close) => self.settings = None,
             Some(Decision::Reset) => {
-                let mut defaults = self.store.defaults();
+                let mut defaults = self
+                    .running
+                    .lock()
+                    .expect("config mutex poisoned")
+                    .store
+                    .defaults();
                 defaults.window = self.current_window;
                 self.settings = Some(Draft::new(defaults));
             }
@@ -187,9 +246,12 @@ impl MainView {
             ));
         }
         // Drain pending writes before copying a database to another directory.
-        self.monitor = None;
+        let shared = self.running.clone();
+        let mut running = shared.lock().expect("config mutex poisoned");
+        running.monitor = None;
         self.cleanup = None;
-        if let Err(error) = self.store.save(next.clone()) {
+        if let Err(error) = running.store.save(next.clone()) {
+            drop(running);
             self.restore_shortcut(previous_shortcut);
             if autostart_changed
                 && let Err(rollback) = system_settings::set_autostart(old.autostart)
@@ -204,7 +266,17 @@ impl MainView {
                 self.tr("设置未保存", "Settings were not saved")
             ));
         }
+        running.config = next.clone();
+        drop(running);
         self.config = next;
+        if old.show_title_bar != self.config.show_title_bar {
+            super::window_frame::set_title_bar(self.config.show_title_bar);
+            ctx.send_viewport_cmd(ViewportCommand::Decorations(self.config.show_title_bar));
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        }
+        if let Some(tray) = &self.tray {
+            tray.sync(&self.config);
+        }
         theme::apply(ctx, self.config.theme);
         if storage_changed {
             self.db = Database::open(&self.config.storage_dir).map_err(|error| {
@@ -238,7 +310,8 @@ impl MainView {
             self.config.retention_days,
             self.config.max_items,
         )?);
-        self.monitor = Monitor::start(&self.config, ctx.clone())?;
+        let monitor = Monitor::start(&self.config, ctx.clone())?;
+        self.running.lock().expect("config mutex poisoned").monitor = monitor;
         Ok(())
     }
 
@@ -332,6 +405,7 @@ impl MainView {
             paste::copy(&text)?;
             self.db.touch(id)?;
             if insert && self.config.auto_paste {
+                self.target_locked = false;
                 if !paste::paste_to(self.target) {
                     self.status = Some(
                         self.tr("已复制，请按 Ctrl+V 粘贴", "Copied. Press Ctrl+V to paste.")
@@ -386,7 +460,13 @@ impl MainView {
                 } else {
                     format!("{} clips", self.rows.len())
                 };
-                ui.label(RichText::new(title).size(14.0).color(p.muted));
+                let drag = ui.add_sized(
+                    [ui.available_width(), 22.0],
+                    Label::new(RichText::new(title).size(14.0).color(p.muted)).sense(Sense::drag()),
+                );
+                if drag.drag_started() {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
             });
         TopBottomPanel::bottom("history-footer")
             .frame(
@@ -543,16 +623,26 @@ impl MainView {
 
 impl eframe::App for MainView {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if !self.frame_installed {
+            self.frame_installed = super::window_frame::install(self.config.show_title_bar);
+        }
         self.remember_window(ctx);
+        self.tray_actions(ctx);
+        self.handle_blur(ctx);
         if let Some(target) = self.hotkeys.as_ref().and_then(Hotkeys::previous_target) {
-            self.target = target;
-            ctx.memory_mut(|mem| mem.request_focus(Id::new(SEARCH)));
+            self.target_locked |= target.is_some();
+            if target.is_some() {
+                self.target = target;
+            }
+            self.focus_search(ctx);
         }
         if self.settings.is_some() {
             self.settings_view(ctx);
             return;
         }
-        if let Some(target) = paste::previous_window() {
+        if !self.target_locked
+            && let Some(target) = paste::previous_window()
+        {
             self.target = Some(target);
         }
         let now = Instant::now();
@@ -576,11 +666,13 @@ impl eframe::App for MainView {
     }
 
     fn on_exit(&mut self) {
-        if self.current_window == self.config.window {
+        let mut running = self.running.lock().expect("config mutex poisoned");
+        let mut latest = running.config.clone();
+        if self.current_window == latest.window {
             return;
         }
-        self.config.window = self.current_window;
-        if let Err(error) = self.store.save(self.config.clone()) {
+        latest.window = self.current_window;
+        if let Err(error) = running.store.save(latest) {
             tracing::error!(%error,"could not save window geometry");
         }
     }
@@ -679,19 +771,20 @@ fn render_row(
             rect.bottom() - 1.0,
         ),
     );
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(content)
-            .layout(Layout::left_to_right(Align::Center)),
-        |ui| {
-            ui.add(
-                Label::new(RichText::new(preview(&row.content)).size(14.0).color(p.ink))
-                    .truncate()
-                    .sense(Sense::hover()),
-            );
-        },
+    // The row owns pointer interaction; painting the text avoids a nested UI covering it.
+    let galley = egui::WidgetText::from(RichText::new(preview(&row.content)).size(14.0))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            content.width(),
+            FontId::proportional(14.0),
+        );
+    painter.with_clip_rect(content).galley(
+        pos2(content.left(), content.center().y - galley.size().y * 0.5),
+        galley,
+        p.ink,
     );
-    let mut action = state.double_clicked().then_some(RowAction::Insert);
+    let mut action = state.clicked().then_some(RowAction::Insert);
     if hovered {
         for (slot, (glyph, hint, event)) in [
             ("\u{e8c8}", tr(language, "复制", "Copy"), RowAction::Copy),
@@ -838,6 +931,79 @@ mod tests {
         paste::tests::assert_clipboard(text);
     }
 
+    #[test]
+    fn row_body_and_copy_button_dispatch_separate_actions() {
+        assert!(matches!(
+            click_row(pos2(120.0, 20.0)),
+            Some(RowAction::Insert)
+        ));
+        assert!(matches!(
+            click_row(pos2(380.0, 20.0)),
+            Some(RowAction::Copy)
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires the isolated clipboard fixture"]
+    fn single_click_copies_full_unicode_when_auto_paste_is_off() {
+        assert_eq!(std::env::var("CLIPRUST_ISOLATED_TEST").as_deref(), Ok("1"));
+        let fixture = tempfile::tempdir().unwrap();
+        let db = Database::open(fixture.path()).unwrap();
+        let text = "点一次 😀\r\n完整记录";
+        let id = db.capture(text, "fixture").unwrap();
+        let mut cfg = Config::defaults(fixture.path().to_path_buf());
+        cfg.auto_paste = false;
+        let mut view = MainView::new(Store::system().unwrap(), cfg, None, db, None);
+        let action = click_row(pos2(120.0, 20.0)).unwrap();
+        view.execute(id, action);
+        assert_eq!(view.status.as_deref(), Some("已复制"));
+        paste::tests::assert_clipboard(text);
+    }
+
+    fn click_row(pos: egui::Pos2) -> Option<RowAction> {
+        let fixture = tempfile::tempdir().unwrap();
+        let db = Database::open(fixture.path()).unwrap();
+        db.capture("click me", "fixture").unwrap();
+        let cfg = Config::defaults(fixture.path().to_path_buf());
+        let view = MainView::new(Store::system().unwrap(), cfg, None, db, None);
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut action = None;
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![],
+            vec![egui::Event::PointerMoved(pos)],
+            vec![click(true)],
+            vec![click(false)],
+        ] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(480.0, 560.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        action = render_row(
+                            ui,
+                            &view.rows[0],
+                            0,
+                            false,
+                            &Palette::new(view.config.theme),
+                            view.config.language,
+                        )
+                        .1;
+                    });
+                },
+            );
+        }
+        action
+    }
     #[test]
     fn render_5000_rows_builds_only_visible_rows() {
         let fixture = tempfile::tempdir().unwrap();

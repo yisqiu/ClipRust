@@ -25,6 +25,7 @@ pub struct Config {
     pub theme: Theme,
     pub language: Language,
     pub hide_on_blur: bool,
+    pub show_title_bar: bool,
     pub window: Window,
 }
 
@@ -76,10 +77,11 @@ impl Config {
             ignore_blank: true,
             autostart: false,
             auto_paste: true,
-            hotkey: "Alt+V".into(),
+            hotkey: "Ctrl+Shift+X".into(),
             theme: Theme::Dark,
             language: Language::Chinese,
             hide_on_blur: true,
+            show_title_bar: false,
             window: Window::default(),
         }
     }
@@ -120,8 +122,8 @@ impl Config {
             warnings.push("storage_dir was not absolute; restored default".into());
         }
         if crate::hotkey::Shortcut::parse(&self.hotkey).is_none() {
-            self.hotkey = "Alt+V".into();
-            warnings.push("hotkey was invalid; restored Alt+V".into());
+            self.hotkey = "Ctrl+Shift+X".into();
+            warnings.push("hotkey was invalid; restored Ctrl+Shift+X".into());
         }
         let original = self.window;
         self.window.width = if original.width.is_finite() {
@@ -168,7 +170,7 @@ impl Store {
         ))
     }
 
-    fn new(directory: PathBuf, default_dir: PathBuf) -> Self {
+    pub(crate) fn new(directory: PathBuf, default_dir: PathBuf) -> Self {
         Self {
             file: directory.join("config.toml"),
             default_dir,
@@ -311,12 +313,12 @@ mod tests {
         assert!(!recovered);
         assert_eq!(cfg.storage_dir, store.default_dir);
         assert!(cfg.listen_enabled && cfg.ignore_blank && cfg.auto_paste && cfg.hide_on_blur);
-        assert!(!cfg.autostart);
+        assert!(!cfg.autostart && !cfg.show_title_bar);
         assert_eq!(
             (cfg.retention_days, cfg.max_items, cfg.max_text_kb),
             (30, 5000, 1024)
         );
-        assert_eq!(cfg.hotkey, "Alt+V");
+        assert_eq!(cfg.hotkey, "Ctrl+Shift+X");
         assert_eq!(
             (cfg.theme, cfg.language, cfg.window),
             (Theme::Dark, Language::Chinese, Window::default())

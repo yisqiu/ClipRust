@@ -6,8 +6,11 @@ mod hotkey;
 mod instance;
 mod monitor;
 mod paste;
+mod placement;
+mod runtime;
 mod system_settings;
 mod theme;
+mod tray;
 mod ui;
 
 fn main() {
@@ -23,10 +26,7 @@ fn run() -> config::Result<()> {
     let target = paste::previous_window();
     let mut store = config::Store::system()?;
     store.initialize_log()?;
-    let (config, recovered) = store.load()?;
-    let mut database = db::Database::open(&config.storage_dir)?;
-    let removed = database.cleanup(config.retention_days, config.max_items)?;
-    tracing::info!(removed, "startup cleanup finished");
+    let (config, recovered, database) = initialize_data(&mut store)?;
     let cleanup = db::CleanupWorker::start(
         config.storage_dir.clone(),
         config.retention_days,
@@ -42,7 +42,9 @@ fn run() -> config::Result<()> {
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([config.window.width, config.window.height])
         .with_min_inner_size([320.0, 300.0])
-        .with_icon(icon);
+        .with_icon(icon)
+        .with_decorations(config.show_title_bar)
+        .with_resizable(true);
     if let (Some(x), Some(y)) = (config.window.x, config.window.y) {
         viewport = viewport.with_position([x, y]);
     }
@@ -71,4 +73,43 @@ fn run() -> config::Result<()> {
         }),
     )?;
     Ok(())
+}
+
+fn initialize_data(
+    store: &mut config::Store,
+) -> config::Result<(config::Config, bool, db::Database)> {
+    let (config, recovered) = store.load()?;
+    let mut database = db::Database::open(&config.storage_dir)?;
+    let removed = database.cleanup(config.retention_days, config.max_items)?;
+    tracing::info!(removed, "startup cleanup finished");
+    Ok((config, recovered, database))
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn clean_start_creates_configuration_and_empty_sqlite() {
+        let temp = tempfile::tempdir().unwrap();
+        let roaming = temp.path().join("roaming").join("ClipRust");
+        let local = temp.path().join("local").join("ClipRust");
+        assert!(!roaming.exists());
+        assert!(!local.exists());
+        let mut store = config::Store::new(roaming.clone(), local.clone());
+        let (config, recovered, database) = initialize_data(&mut store).unwrap();
+        assert!(!recovered);
+        assert_eq!(config, config::Config::defaults(local.clone()));
+        let path = roaming.join("config.toml");
+        let persisted: config::Config =
+            toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(persisted, config);
+        assert!(local.join(config::DATABASE).is_file());
+        assert!(database.search("", db::Filter::All).unwrap().is_empty());
+        drop(database);
+        let (reopened, recovered, database) = initialize_data(&mut store).unwrap();
+        assert!(!recovered);
+        assert_eq!(reopened, config);
+        assert!(database.search("", db::Filter::All).unwrap().is_empty());
+    }
 }

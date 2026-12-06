@@ -1,0 +1,309 @@
+use crate::instance;
+use std::{
+    cell::Cell,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::Gdi::ClientToScreen,
+    UI::{
+        HiDpi::GetDpiForWindow,
+        Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture},
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::{
+            GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP,
+            HTTOPLEFT, HTTOPRIGHT, IsZoomed, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+            WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY,
+            WM_NCHITTEST, WM_NCLBUTTONDOWN,
+        },
+    },
+};
+
+static HAS_TITLE_BAR: AtomicBool = AtomicBool::new(false);
+const SUBCLASS_ID: usize = 0x4352;
+thread_local! { static DRAG: Cell<Option<Drag>> = const { Cell::new(None) }; }
+
+#[derive(Clone, Copy)]
+struct Drag {
+    hit: u32,
+    start: POINT,
+    rect: RECT,
+    dpi: i32,
+}
+
+pub fn set_title_bar(show: bool) {
+    HAS_TITLE_BAR.store(show, Ordering::Relaxed);
+}
+
+pub fn install(show_title_bar: bool) -> bool {
+    set_title_bar(show_title_bar);
+    let window = instance::own_window();
+    !window.is_null()
+        && unsafe { SetWindowSubclass(window, Some(resize_proc), SUBCLASS_ID, 0) != 0 }
+}
+
+fn point(l: LPARAM) -> POINT {
+    POINT {
+        x: (l as u16 as i16) as i32,
+        y: ((l as usize >> 16) as u16 as i16) as i32,
+    }
+}
+
+unsafe extern "system" fn resize_proc(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    match msg {
+        WM_NCHITTEST | WM_NCLBUTTONDOWN
+            if !HAS_TITLE_BAR.load(Ordering::Relaxed) && unsafe { IsZoomed(hwnd) } == 0 =>
+        {
+            let at = point(l);
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut rect) } != 0 {
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
+                if let Some(hit) = resize_hit(rect, at, (12 * dpi + 95) / 96) {
+                    if msg == WM_NCHITTEST {
+                        return hit as LRESULT;
+                    }
+                    if w == hit as WPARAM {
+                        // Keep the resize in the client event loop, independent of the
+                        // system modal sizing loop and winit's window frame policy.
+                        unsafe {
+                            SetCapture(hwnd);
+                        }
+                        if unsafe { GetCapture() } == hwnd {
+                            DRAG.set(Some(Drag {
+                                hit,
+                                start: at,
+                                rect,
+                                dpi,
+                            }));
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+        WM_MOUSEMOVE | WM_LBUTTONUP if DRAG.get().is_some() => {
+            if let Some(drag) = DRAG.get() {
+                let mut at = point(l);
+                if unsafe { ClientToScreen(hwnd, &mut at) } != 0 {
+                    let r = drag.bounds(at);
+                    unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            std::ptr::null_mut(),
+                            r.left,
+                            r.top,
+                            r.right - r.left,
+                            r.bottom - r.top,
+                            SWP_NOACTIVATE | SWP_NOZORDER,
+                        );
+                    }
+                }
+            }
+            if msg == WM_LBUTTONUP {
+                DRAG.set(None);
+                unsafe {
+                    ReleaseCapture();
+                }
+            }
+            return 0;
+        }
+        WM_CAPTURECHANGED => DRAG.set(None),
+        WM_CANCELMODE | WM_NCDESTROY => {
+            if DRAG.replace(None).is_some() && unsafe { GetCapture() } == hwnd {
+                unsafe {
+                    ReleaseCapture();
+                }
+            }
+            if msg == WM_NCDESTROY {
+                unsafe {
+                    RemoveWindowSubclass(hwnd, Some(resize_proc), SUBCLASS_ID);
+                }
+            }
+        }
+        _ => {}
+    }
+    unsafe { DefSubclassProc(hwnd, msg, w, l) }
+}
+
+fn resize_hit(r: RECT, p: POINT, grip: i32) -> Option<u32> {
+    if !(r.left..r.right).contains(&p.x) || !(r.top..r.bottom).contains(&p.y) {
+        return None;
+    }
+    let h = if p.x - r.left < grip {
+        -1
+    } else if r.right - p.x <= grip {
+        1
+    } else {
+        0
+    };
+    let v = if p.y - r.top < grip {
+        -1
+    } else if r.bottom - p.y <= grip {
+        1
+    } else {
+        0
+    };
+    match (h, v) {
+        (-1, -1) => Some(HTTOPLEFT),
+        (0, -1) => Some(HTTOP),
+        (1, -1) => Some(HTTOPRIGHT),
+        (-1, 0) => Some(HTLEFT),
+        (1, 0) => Some(HTRIGHT),
+        (-1, 1) => Some(HTBOTTOMLEFT),
+        (0, 1) => Some(HTBOTTOM),
+        (1, 1) => Some(HTBOTTOMRIGHT),
+        _ => None,
+    }
+}
+
+impl Drag {
+    fn bounds(self, at: POINT) -> RECT {
+        let mut r = self.rect;
+        let dx = at.x - self.start.x;
+        let dy = at.y - self.start.y;
+        let min_w = 320 * self.dpi / 96;
+        let min_h = 300 * self.dpi / 96;
+        match self.hit {
+            HTLEFT | HTTOPLEFT | HTBOTTOMLEFT => r.left = (r.left + dx).min(r.right - min_w),
+            HTRIGHT | HTTOPRIGHT | HTBOTTOMRIGHT => r.right = (r.right + dx).max(r.left + min_w),
+            _ => {}
+        }
+        match self.hit {
+            HTTOP | HTTOPLEFT | HTTOPRIGHT => r.top = (r.top + dy).min(r.bottom - min_h),
+            HTBOTTOM | HTBOTTOMLEFT | HTBOTTOMRIGHT => {
+                r.bottom = (r.bottom + dy).max(r.top + min_h)
+            }
+            _ => {}
+        }
+        r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CASES: [(i32, i32, u32, i32, i32); 8] = [
+        (5, 5, HTTOPLEFT, -1, -1),
+        (200, 5, HTTOP, 0, -1),
+        (395, 5, HTTOPRIGHT, 1, -1),
+        (5, 200, HTLEFT, -1, 0),
+        (395, 200, HTRIGHT, 1, 0),
+        (5, 395, HTBOTTOMLEFT, -1, 1),
+        (200, 395, HTBOTTOM, 0, 1),
+        (395, 395, HTBOTTOMRIGHT, 1, 1),
+    ];
+
+    #[test]
+    fn all_eight_handles_resize_only_the_dragged_sides() {
+        let r = RECT {
+            left: -500,
+            top: -500,
+            right: -100,
+            bottom: -100,
+        };
+        for (x, y, hit, h, v) in CASES {
+            let start = POINT {
+                x: r.left + x,
+                y: r.top + y,
+            };
+            assert_eq!(resize_hit(r, start, 12), Some(hit));
+            let out = Drag {
+                hit,
+                start,
+                rect: r,
+                dpi: 96,
+            }
+            .bounds(POINT {
+                x: start.x + 40 * h,
+                y: start.y + 35 * v,
+            });
+            assert_eq!(
+                (out.left, out.top, out.right, out.bottom),
+                (
+                    r.left - if h < 0 { 40 } else { 0 },
+                    r.top - if v < 0 { 35 } else { 0 },
+                    r.right + if h > 0 { 40 } else { 0 },
+                    r.bottom + if v > 0 { 35 } else { 0 },
+                )
+            );
+        }
+        assert_eq!(resize_hit(r, POINT { x: -300, y: -300 }, 12), None);
+    }
+
+    #[test]
+    #[ignore = "requires the isolated Windows desktop fixture"]
+    fn eight_native_drags_change_actual_window_rect() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SendMessageW, WS_POPUP,
+        };
+
+        fn pack(x: i32, y: i32) -> LPARAM {
+            ((x as u16 as u32) | ((y as u16 as u32) << 16)) as LPARAM
+        }
+
+        assert_eq!(std::env::var("CLIPRUST_ISOLATED_TEST").as_deref(), Ok("1"));
+        let class: Vec<u16> = "STATIC".encode_utf16().chain([0]).collect();
+        unsafe {
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                WS_POPUP,
+                50,
+                50,
+                400,
+                400,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            set_title_bar(false);
+            assert_ne!(
+                SetWindowSubclass(hwnd, Some(resize_proc), SUBCLASS_ID, 0),
+                0
+            );
+            for (x, y, hit, h, v) in CASES {
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    50,
+                    50,
+                    400,
+                    400,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+                let down = pack(50 + x, 50 + y);
+                assert_eq!(SendMessageW(hwnd, WM_NCHITTEST, 0, down), hit as LRESULT);
+                SendMessageW(hwnd, WM_NCLBUTTONDOWN, hit as WPARAM, down);
+                assert_eq!(GetCapture(), hwnd);
+                SendMessageW(hwnd, WM_MOUSEMOVE, 1, pack(x + 40 * h, y + 35 * v));
+                let mut actual = RECT::default();
+                assert_ne!(GetWindowRect(hwnd, &mut actual), 0);
+                assert_eq!(actual.right - actual.left, 400 + 40 * h.abs());
+                assert_eq!(actual.bottom - actual.top, 400 + 35 * v.abs());
+                let end = pack(50 + x + 40 * h - actual.left, 50 + y + 35 * v - actual.top);
+                SendMessageW(hwnd, WM_LBUTTONUP, 0, end);
+                assert!(GetCapture().is_null());
+                SendMessageW(hwnd, WM_MOUSEMOVE, 0, pack(x + 100 * h, y + 100 * v));
+                let mut released = RECT::default();
+                assert_ne!(GetWindowRect(hwnd, &mut released), 0);
+                assert_eq!(
+                    (released.left, released.top, released.right, released.bottom),
+                    (actual.left, actual.top, actual.right, actual.bottom)
+                );
+            }
+            DestroyWindow(hwnd);
+        }
+    }
+}

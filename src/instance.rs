@@ -1,10 +1,12 @@
 use std::{io, ptr, thread, time::Duration};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND},
+    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, RECT},
+    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
     System::Threading::CreateMutexW,
     UI::WindowsAndMessaging::{
-        FindWindowW, GetWindowThreadProcessId, IsIconic, MB_ICONERROR, MB_ICONWARNING, MessageBoxW,
-        SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindowAsync,
+        FindWindowW, GetWindowRect, GetWindowThreadProcessId, IsIconic, MB_ICONERROR,
+        MB_ICONWARNING, MessageBoxW, SW_RESTORE, SW_SHOW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+        SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
     },
 };
 
@@ -112,4 +114,45 @@ pub fn reveal_own_window() {
             SetForegroundWindow(window);
         }
     }
+}
+
+pub fn summon_own_window() {
+    let window = own_window();
+    if window.is_null() {
+        return;
+    }
+    unsafe {
+        let anchor = crate::placement::current();
+        let mut bounds = RECT::default();
+        if let Some(anchor) = anchor
+            && GetWindowRect(window, &mut bounds) != 0
+        {
+            let monitor = MonitorFromPoint(anchor.point, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0 {
+                let (x, y, width, height) = crate::placement::fit(
+                    anchor,
+                    info.rcWork,
+                    bounds.right - bounds.left,
+                    bounds.bottom - bounds.top,
+                );
+                if IsIconic(window) != 0 {
+                    ShowWindowAsync(window, SW_RESTORE);
+                }
+                SetWindowPos(
+                    window,
+                    ptr::null_mut(),
+                    x,
+                    y,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+                );
+            }
+        }
+    }
+    reveal_own_window();
 }

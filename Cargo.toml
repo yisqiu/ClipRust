@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 eframe = { version = "0.33", default-features = false, features = ["default_fonts", "wgpu", "accesskit"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Security", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Security", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 wgpu = { version = "27", default-features = false, features = ["dx12", "wgsl"] }
 
@@ -18,6 +18,8 @@ tracing-appender = "0.2"
 tracing-subscriber = "0.3"
 
 sha2 = "0.10"
+
+windows = { version = "0.61", features = ["Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant"] }
 
 [build-dependencies]
 winresource = "0.1"
