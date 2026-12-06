@@ -3,8 +3,8 @@ use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE},
     System::Threading::CreateMutexW,
     UI::WindowsAndMessaging::{
-        FindWindowW, IsIconic, MB_ICONERROR, MessageBoxW, SW_RESTORE, SW_SHOW, SetForegroundWindow,
-        ShowWindowAsync,
+        FindWindowW, IsIconic, MB_ICONERROR, MB_ICONWARNING, MessageBoxW, SW_RESTORE, SW_SHOW,
+        SetForegroundWindow, ShowWindowAsync,
     },
 };
 
@@ -67,6 +67,17 @@ pub fn show_error(message: &str) {
             wide(message).as_ptr(),
             wide(TITLE).as_ptr(),
             MB_ICONERROR,
+        );
+    }
+}
+
+pub fn show_warning(message: &str) {
+    unsafe {
+        MessageBoxW(
+            ptr::null_mut(),
+            wide(message).as_ptr(),
+            wide(TITLE).as_ptr(),
+            MB_ICONWARNING,
         );
     }
 }

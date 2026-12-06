@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod config;
 mod instance;
 mod theme;
 mod ui;
@@ -10,25 +11,44 @@ fn main() {
     }
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
+fn run() -> config::Result<()> {
     let Some(_instance) = instance::Instance::acquire()? else {
         return Ok(());
     };
+    let mut store = config::Store::system()?;
+    store.initialize_log()?;
+    let (config, recovered) = store.load()?;
+    if recovered {
+        instance::show_warning(
+            "配置文件已损坏。原文件已备份为 config.toml.bak，本次使用默认设置。\nConfiguration restored from defaults. The original was saved as config.toml.bak.",
+        );
+    }
 
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/cliprust.png"))?;
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size([config.window.width, config.window.height])
+        .with_min_inner_size([320.0, 300.0])
+        .with_icon(icon);
+    if let (Some(x), Some(y)) = (config.window.x, config.window.y) {
+        viewport = viewport.with_position([x, y]);
+    }
+    tracing::info!(
+        theme = ?config.theme,
+        window = ?config.window,
+        retention_days = config.retention_days,
+        max_items = config.max_items,
+        "configuration loaded"
+    );
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([480.0, 560.0])
-            .with_min_inner_size([320.0, 300.0])
-            .with_icon(icon),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
         instance::TITLE,
         options,
-        Box::new(|cc| {
-            theme::apply(&cc.egui_ctx);
-            Ok(Box::new(ui::MainView))
+        Box::new(move |cc| {
+            theme::apply(&cc.egui_ctx, config.theme);
+            Ok(Box::new(ui::MainView::new(store, config)))
         }),
     )?;
     Ok(())
