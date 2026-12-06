@@ -3,6 +3,7 @@
 mod config;
 pub mod db;
 mod diagnostics;
+pub mod history;
 mod hotkey;
 mod instance;
 mod monitor;
@@ -33,11 +34,6 @@ fn run() -> config::Result<()> {
     let mut store = config::Store::system()?;
     store.initialize_log()?;
     let (config, recovered, database) = initialize_data(&mut store)?;
-    let cleanup = db::CleanupWorker::start(
-        config.storage_dir.clone(),
-        config.retention_days,
-        config.max_items,
-    )?;
     if recovered {
         instance::show_warning(
             "配置文件已损坏。原文件已备份为 config.toml.bak，本次使用默认设置。\nConfiguration restored from defaults. The original was saved as config.toml.bak.",
@@ -72,10 +68,10 @@ fn run() -> config::Result<()> {
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx, config.theme);
             theme::install_fonts(&cc.egui_ctx);
-            let monitor = monitor::Monitor::start(&config, cc.egui_ctx.clone())
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
-            let mut view = ui::MainView::new(store, config, monitor, database, target);
-            view.attach_system(&cc.egui_ctx, cleanup)?;
+            let mut view = ui::MainView::new(store, config, database, target)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            view.attach_system(&cc.egui_ctx)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
             diagnostics::event("ui_ready");
             Ok(Box::new(view))
         }),

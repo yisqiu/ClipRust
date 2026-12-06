@@ -32,6 +32,7 @@ PRAGMA user_version = 1;";
 pub struct Database {
     conn: Connection,
     last_write: Cell<i64>,
+    selects: Cell<usize>,
 }
 
 #[derive(Debug)]
@@ -47,12 +48,107 @@ pub struct Clip {
     pub pinned_at: Option<i64>,
 }
 
+pub const PAGE_SIZE: usize = 50;
+const FAVORITE: u8 = 1;
+const PINNED: u8 = 2;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RowLite {
+    pub id: i64,
+    pub last_used_at: i64,
+    flags: u8,
+    pub preview: Box<str>,
+}
+
+/// Descending in the same order as the SQLite clips_order index.
+pub type Cursor = (bool, i64, i64);
+
+impl RowLite {
+    fn new(id: i64, last_used_at: i64, favorite: bool, pinned: bool, text: &str) -> Self {
+        let mut preview = String::with_capacity(160);
+        let mut pending_space = false;
+        let mut length = 0;
+        for ch in text.chars().take(400) {
+            if ch.is_whitespace() {
+                pending_space = length > 0;
+                continue;
+            }
+            if pending_space {
+                if length + 1 >= 160 {
+                    break;
+                }
+                preview.push(' ');
+                length += 1;
+                pending_space = false;
+            }
+            preview.push(ch);
+            length += 1;
+            if length == 160 {
+                break;
+            }
+        }
+        if preview.is_empty() {
+            preview.push('·');
+        }
+        Self {
+            id,
+            last_used_at,
+            flags: (u8::from(favorite) * FAVORITE) | (u8::from(pinned) * PINNED),
+            preview: preview.into_boxed_str(),
+        }
+    }
+
+    pub fn favorite(&self) -> bool {
+        self.flags & FAVORITE != 0
+    }
+    pub fn pinned(&self) -> bool {
+        self.flags & PINNED != 0
+    }
+    pub fn set_favorite(&mut self, value: bool) {
+        self.flags = (self.flags & !FAVORITE) | (u8::from(value) * FAVORITE);
+    }
+    pub fn set_pinned(&mut self, value: bool) {
+        self.flags = (self.flags & !PINNED) | (u8::from(value) * PINNED);
+    }
+    pub fn cursor(&self) -> Cursor {
+        (self.pinned(), self.last_used_at, self.id)
+    }
+}
+
+pub struct CapturedRow {
+    pub row: RowLite,
+    pub inserted: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Filter {
     #[default]
     All,
     Favorites,
     Pinned,
+}
+
+impl Filter {
+    fn predicate(self) -> &'static str {
+        match self {
+            Self::All => "",
+            Self::Favorites => " AND favorite=1",
+            Self::Pinned => " AND pinned=1",
+        }
+    }
+}
+
+fn search_pattern(query: &str) -> String {
+    let mut pattern = String::with_capacity(query.len() + 2);
+    pattern.push('%');
+    for ch in query.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    pattern
 }
 
 impl Database {
@@ -84,6 +180,7 @@ impl Database {
         Ok(Self {
             conn,
             last_write: Cell::new(last_write),
+            selects: Cell::new(0),
         })
     }
 
@@ -94,26 +191,75 @@ impl Database {
     }
 
     pub fn capture(&self, content: &str, source_app: &str) -> Result<i64> {
+        Ok(self.capture_metadata(content, source_app)?.0)
+    }
+
+    pub fn capture_row(&self, content: &str, source_app: &str) -> Result<CapturedRow> {
+        let (id, last_used_at, favorite, pinned, inserted) =
+            self.capture_metadata(content, source_app)?;
+        Ok(CapturedRow {
+            row: RowLite::new(id, last_used_at, favorite, pinned, content),
+            inserted,
+        })
+    }
+
+    fn capture_metadata(
+        &self,
+        content: &str,
+        source_app: &str,
+    ) -> Result<(i64, i64, bool, bool, bool)> {
         let hash = Sha256::digest(content.as_bytes());
-        let id = self.conn.query_row(
+        Ok(self.conn.query_row(
             "INSERT INTO clips(content,hash,source_app,char_count,created_at,last_used_at)
              VALUES (?1,?2,?3,?4,?5,?5)
              ON CONFLICT(hash) DO UPDATE SET last_used_at=excluded.last_used_at,copy_count=clips.copy_count+1
-             RETURNING id",
+             RETURNING id,last_used_at,favorite,pinned,copy_count=1",
             params![content, &hash[..], source_app, content.chars().count() as i64, self.next_timestamp()],
-            |row| row.get(0),
-        )?;
-        Ok(id)
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?)
     }
 
-    pub fn data_version(&self) -> Result<i64> {
+    pub fn select_count(&self) -> usize {
+        self.selects.get()
+    }
+
+    fn record_select(&self) {
+        self.selects.set(self.selects.get().saturating_add(1));
+    }
+    pub fn count(&self) -> Result<usize> {
+        self.record_select();
         Ok(self
             .conn
-            .pragma_query_value(None, "data_version", |r| r.get(0))?)
+            .query_row("SELECT count(*) FROM clips", [], |row| row.get(0))?)
     }
 
-    pub fn search_previews(&self, query: &str, filter: Filter) -> Result<Vec<Clip>> {
-        self.search_with_projection(query, filter, "substr(content,1,280)")
+    pub fn page(&self, query: &str, filter: Filter, after: Option<Cursor>) -> Result<Vec<RowLite>> {
+        self.record_select();
+        let mut sql = String::from(
+            "SELECT id,last_used_at,favorite,pinned,substr(content,1,400) FROM clips WHERE 1=1",
+        );
+        let pattern = (!query.is_empty()).then(|| search_pattern(query));
+        if pattern.is_some() {
+            sql.push_str(r" AND content LIKE ?1 ESCAPE '\'");
+        }
+        sql.push_str(filter.predicate());
+        if after.is_some() {
+            sql.push_str(" AND (pinned,last_used_at,id) < (?2,?3,?4)");
+        }
+        sql.push_str(" ORDER BY pinned DESC,last_used_at DESC,id DESC LIMIT ?5");
+        let (pinned, stamp, id) = after.unwrap_or_default();
+        let mut statement = self.conn.prepare_cached(&sql)?;
+        let result = statement.query_map(params![pattern, pinned, stamp, id, PAGE_SIZE], |r| {
+            let text: String = r.get(4)?;
+            Ok(RowLite::new(
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                &text,
+            ))
+        })?;
+        Ok(result.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn search(&self, query: &str, filter: Filter) -> Result<Vec<Clip>> {
@@ -126,18 +272,9 @@ impl Database {
         filter: Filter,
         projection: &str,
     ) -> Result<Vec<Clip>> {
-        let pattern = format!(
-            "%{}%",
-            query
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        );
-        let predicate = match filter {
-            Filter::All => "",
-            Filter::Favorites => " AND favorite=1",
-            Filter::Pinned => " AND pinned=1",
-        };
+        self.record_select();
+        let pattern = search_pattern(query);
+        let predicate = filter.predicate();
         let sql = format!(
             "SELECT id,{projection},char_count,created_at,last_used_at,copy_count,favorite,pinned,pinned_at
              FROM clips WHERE (?1 IS NULL OR content LIKE ?1 ESCAPE '\\'){predicate}
@@ -178,20 +315,21 @@ impl Database {
         Ok(())
     }
 
-    pub fn delete(&self, id: i64) -> Result<()> {
-        self.conn.execute("DELETE FROM clips WHERE id=?1", [id])?;
-        Ok(())
+    pub fn delete(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM clips WHERE id=?1", [id])? != 0)
     }
 
-    pub fn touch(&self, id: i64) -> Result<()> {
+    pub fn touch(&self, id: i64) -> Result<i64> {
+        let stamp = self.next_timestamp();
         self.conn.execute(
             "UPDATE clips SET last_used_at=?2 WHERE id=?1",
-            params![id, self.next_timestamp()],
+            params![id, stamp],
         )?;
-        Ok(())
+        Ok(stamp)
     }
 
     pub fn content(&self, id: i64) -> Result<Option<String>> {
+        self.record_select();
         Ok(self
             .conn
             .query_row("SELECT content FROM clips WHERE id=?1", [id], |row| {
@@ -205,19 +343,37 @@ impl Database {
     }
 
     fn cleanup_at(&mut self, now: i64, retention_days: i64, max_items: i64) -> Result<usize> {
+        Ok(self.cleanup_ids_at(now, retention_days, max_items)?.len())
+    }
+
+    fn cleanup_ids_at(
+        &mut self,
+        now: i64,
+        retention_days: i64,
+        max_items: i64,
+    ) -> Result<Vec<i64>> {
         let tx = self.conn.transaction()?;
-        let old = tx.execute(
-            "DELETE FROM clips WHERE favorite=0 AND pinned=0 AND last_used_at < ?1",
-            [now.saturating_sub(retention_days.saturating_mul(DAY_MS))],
-        )?;
-        let over = tx.execute(
-            "DELETE FROM clips WHERE id IN (
-                SELECT id FROM clips WHERE favorite=0 AND pinned=0 ORDER BY last_used_at DESC,id DESC
-                LIMIT -1 OFFSET max(0, ?1-(SELECT count(*) FROM clips WHERE favorite=1 OR pinned=1))
-            )", [max_items],
-        )?;
+        let mut ids = {
+            let mut stmt = tx.prepare("DELETE FROM clips WHERE favorite=0 AND pinned=0 AND last_used_at < ?1 RETURNING id")?;
+            stmt.query_map(
+                [now.saturating_sub(retention_days.saturating_mul(DAY_MS))],
+                |r| r.get(0),
+            )?
+            .collect::<rusqlite::Result<Vec<i64>>>()?
+        };
+        {
+            let mut stmt = tx.prepare(
+                "DELETE FROM clips WHERE id IN (
+                    SELECT id FROM clips WHERE favorite=0 AND pinned=0 ORDER BY last_used_at DESC,id DESC
+                    LIMIT -1 OFFSET max(0, ?1-(SELECT count(*) FROM clips WHERE favorite=1 OR pinned=1))
+                ) RETURNING id"
+            )?;
+            for id in stmt.query_map([max_items], |r| r.get::<_, i64>(0))? {
+                ids.push(id?);
+            }
+        }
         tx.commit()?;
-        Ok(old + over)
+        Ok(ids)
     }
 }
 
@@ -234,15 +390,38 @@ pub struct CleanupWorker {
 }
 
 impl CleanupWorker {
-    pub fn start(dir: std::path::PathBuf, retention_days: i64, max_items: i64) -> io::Result<Self> {
-        Self::start_with_interval(dir, retention_days, max_items, Duration::from_secs(3600))
+    pub fn start(
+        dir: std::path::PathBuf,
+        retention_days: i64,
+        max_items: i64,
+        feed: crate::history::Feed,
+        ctx: eframe::egui::Context,
+    ) -> io::Result<Self> {
+        Self::start_inner(
+            dir,
+            retention_days,
+            max_items,
+            Duration::from_secs(3600),
+            Some((feed, ctx)),
+        )
     }
 
+    #[cfg(test)]
     fn start_with_interval(
         dir: std::path::PathBuf,
         retention_days: i64,
         max_items: i64,
         interval: Duration,
+    ) -> io::Result<Self> {
+        Self::start_inner(dir, retention_days, max_items, interval, None)
+    }
+
+    fn start_inner(
+        dir: std::path::PathBuf,
+        retention_days: i64,
+        max_items: i64,
+        interval: Duration,
+        notify: Option<(crate::history::Feed, eframe::egui::Context)>,
     ) -> io::Result<Self> {
         use std::sync::mpsc::{self, RecvTimeoutError};
         let (stop, signal) = mpsc::channel();
@@ -250,11 +429,20 @@ impl CleanupWorker {
             .name("cliprust-cleanup".into())
             .spawn(move || {
                 while signal.recv_timeout(interval) == Err(RecvTimeoutError::Timeout) {
+                    let _order = notify.as_ref().map(|(feed, _)| feed.write_order());
                     match Database::open(&dir)
-                        .and_then(|mut db| db.cleanup(retention_days, max_items))
+                        .and_then(|mut db| db.cleanup_ids_at(now_ms(), retention_days, max_items))
                     {
-                        Ok(removed) => {
-                            tracing::info!(removed, "scheduled database cleanup finished")
+                        Ok(ids) => {
+                            tracing::info!(
+                                removed = ids.len(),
+                                "scheduled database cleanup finished"
+                            );
+                            if let Some((feed, ctx)) = &notify
+                                && feed.removed(ids)
+                            {
+                                ctx.request_repaint();
+                            }
                         }
                         Err(error) => tracing::error!(%error, "scheduled database cleanup failed"),
                     }
@@ -287,6 +475,69 @@ mod tests {
         (dir, db)
     }
 
+    #[test]
+    fn keyset_crosses_pinned_boundary_and_tied_timestamps_without_skipping() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        for i in 1..=138 {
+            let id = db.capture(&format!("test %_ {i:03}"), "fixture").unwrap();
+            db.conn
+                .execute(
+                    "UPDATE clips SET pinned=?2,last_used_at=42 WHERE id=?1",
+                    params![id, i % 3 == 0],
+                )
+                .unwrap();
+        }
+        let expected: Vec<_> = db
+            .search("", Filter::All)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        let first = db.page("%_", Filter::All, None).unwrap();
+        assert_eq!(first.len(), PAGE_SIZE);
+        assert!(first[45].pinned() && !first[46].pinned());
+        let second = db
+            .page("%_", Filter::All, first.last().map(RowLite::cursor))
+            .unwrap();
+        let third = db
+            .page("%_", Filter::All, second.last().map(RowLite::cursor))
+            .unwrap();
+        assert_eq!((second.len(), third.len()), (50, 38));
+        assert_eq!(
+            first
+                .into_iter()
+                .chain(second)
+                .chain(third)
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(db.count().unwrap(), 138);
+    }
+
+    #[test]
+    fn capture_returns_compact_preview_and_marks_without_an_extra_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let text = format!("  中文\r\n\t😀   {}", "字".repeat(200));
+        let first = db.capture_row(&text, "fixture").unwrap();
+        assert!(first.inserted);
+        assert!(first.row.preview.starts_with("中文 😀 字"));
+        assert_eq!(first.row.preview.chars().count(), 160);
+        db.set_favorite(first.row.id, true).unwrap();
+        db.set_pinned(first.row.id, true).unwrap();
+        let again = db.capture_row(&text, "fixture").unwrap();
+        assert_eq!(again.row.id, first.row.id);
+        assert!(!again.inserted);
+        assert!(again.row.favorite() && again.row.pinned());
+        assert!(again.row.last_used_at > first.row.last_used_at);
+        assert_eq!(db.page("", Filter::All, None).unwrap(), [again.row]);
+        assert_eq!(
+            db.content(first.row.id).unwrap().as_deref(),
+            Some(text.as_str())
+        );
+    }
     #[test]
     fn insertion_wal_schema_and_restart() {
         let (dir, db) = fixture();

@@ -74,7 +74,11 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    pub fn start(config: &Config, repaint: Context) -> Result<Option<Self>> {
+    pub fn start(
+        config: &Config,
+        repaint: Context,
+        changes: crate::history::Feed,
+    ) -> Result<Option<Self>> {
         if !config.listen_enabled {
             tracing::info!("clipboard listener disabled");
             return Ok(None);
@@ -114,8 +118,13 @@ impl Monitor {
                 .name("cliprust-clipboard-writer".into())
                 .spawn(move || {
                     for capture in receive {
-                        match database.capture(&capture.text, &capture.source_app) {
-                            Ok(_) => repaint.request_repaint(),
+                        let _order = changes.write_order();
+                        match database.capture_row(&capture.text, &capture.source_app) {
+                            Ok(row) => {
+                                if changes.captured(row, &capture.text) {
+                                    repaint.request_repaint();
+                                }
+                            }
                             Err(error) => {
                                 tracing::error!(%error, "clipboard text could not be saved")
                             }

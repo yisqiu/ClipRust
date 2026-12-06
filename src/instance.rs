@@ -142,6 +142,10 @@ pub fn dismiss_on_outside_click() -> bool {
     is_passive() && !is_pinned() && DISMISS_OUTSIDE.load(Ordering::Relaxed)
 }
 
+pub fn is_own_window_visible() -> bool {
+    let hwnd = own_window();
+    !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) } != 0
+}
 pub fn hide_own_window() {
     let window = own_window();
     if !window.is_null() {

@@ -311,6 +311,49 @@ pub(crate) mod tests {
         assert_clipboard(expected);
         assert_eq!(unsafe { IsClipboardFormatAvailable(rtf) }, 0);
     }
+    #[test]
+    #[ignore = "helper child for the isolated clipboard fixture"]
+    fn external_copy_child() {
+        if let Ok(text) = std::env::var("CLIPRUST_COPY_FIXTURE_TEXT") {
+            copy_external_fixture_text(&text).unwrap();
+        }
+    }
+    fn copy_external_fixture_text(text: &str) -> io::Result<()> {
+        assert_eq!(std::env::var("CLIPRUST_ISOLATED_TEST").as_deref(), Ok("1"));
+        let owner = unsafe {
+            CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        if owner.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let result = (|| {
+            let _clipboard = Clipboard::open(owner)?;
+            if unsafe { EmptyClipboard() } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let units = wide(text);
+            let bytes =
+                unsafe { std::slice::from_raw_parts(units.as_ptr().cast(), units.len() * 2) };
+            Transfer::new(bytes)?.publish(UNICODE_TEXT)
+        })();
+        unsafe {
+            DestroyWindow(owner);
+        }
+        result
+    }
     pub fn assert_clipboard(expected: &str) {
         let result = Clipboard::open(null_mut()).unwrap();
         let marker = register_format(OWN_WRITE_FORMAT).unwrap();

@@ -3,7 +3,8 @@ use crate::runtime::{RunningConfig, SharedConfig};
 use crate::tray::{Action as TrayAction, Tray};
 use crate::{
     config::{Config, Language, Store, Window},
-    db::{CleanupWorker, Clip, Database, Filter},
+    db::{CleanupWorker, Database, Filter, RowLite},
+    history::{Change, Feed, Page},
     hotkey::{Action as HotkeyAction, Hotkeys, Invocation, Shortcut},
     monitor::Monitor,
     paste, system_settings,
@@ -16,12 +17,12 @@ use eframe::egui::{
 };
 use std::{
     ops::Range,
+    sync::mpsc::Receiver,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const ROW: f32 = 31.0;
 const DEBOUNCE: Duration = Duration::from_millis(150);
-const DB_CHECK: Duration = Duration::from_millis(160);
 const SEARCH: &str = "cliprust-search";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,9 +60,14 @@ pub struct MainView {
     was_focused: bool,
     frame_installed: bool,
     db: Database,
-    version: i64,
-    next_check: Instant,
-    rows: Vec<Clip>,
+    recent: Page,
+    alternative: Option<Page>,
+    total: usize,
+    feed: Feed,
+    changes: Receiver<Change>,
+    query_generation: u64,
+    native_visible: bool,
+    perf_trace: bool,
     filter: Filter,
     query: String,
     effective_query: String,
@@ -80,13 +86,22 @@ impl MainView {
     pub fn new(
         store: Store,
         config: Config,
-        monitor: Option<Monitor>,
         db: Database,
         target: Option<paste::Target>,
-    ) -> Self {
+    ) -> crate::config::Result<Self> {
         let current_window = config.window;
-        let mut view = Self {
-            running: RunningConfig::new(store, config.clone(), monitor),
+        let recent = Page::load(&db, "", Filter::All)?;
+        let total = db.count()?;
+        let selected = recent.rows().first().map(|row| row.id);
+        let (feed, changes) = Feed::channel();
+        tracing::info!(
+            total,
+            cached = recent.rows().len(),
+            capacity = recent.capacity(),
+            "history cache initialized"
+        );
+        Ok(Self {
+            running: RunningConfig::new(store, config.clone(), feed.clone()),
             config,
             current_window,
             cleanup: None,
@@ -98,14 +113,19 @@ impl MainView {
             was_focused: false,
             frame_installed: false,
             db,
-            version: 0,
-            next_check: Instant::now(),
-            rows: Vec::new(),
+            recent,
+            alternative: None,
+            total,
+            feed,
+            changes,
+            query_generation: 0,
+            native_visible: false,
+            perf_trace: std::env::var_os("CLIPRUST_PERF_TRACE").is_some_and(|v| v == "1"),
             filter: Filter::All,
             query: String::new(),
             effective_query: String::new(),
             debounce: None,
-            selected: None,
+            selected,
             visible: 0..0,
             scroll_next: None,
             hover_text: None,
@@ -113,13 +133,11 @@ impl MainView {
             target,
             target_locked: false,
             status: None,
-        };
-        view.refresh(false);
-        view
+        })
     }
 
-    pub fn attach_system(&mut self, ctx: &Context, cleanup: CleanupWorker) -> std::io::Result<()> {
-        self.cleanup = Some(cleanup);
+    pub fn attach_system(&mut self, ctx: &Context) -> crate::config::Result<()> {
+        self.restart_services(ctx)?;
         crate::instance::set_dismiss_outside(self.config.hide_on_blur);
         let hotkeys = Hotkeys::start(ctx.clone())?;
         let requested = Shortcut::parse(&self.config.hotkey);
@@ -198,6 +216,7 @@ impl MainView {
             && self.settings.is_none()
         {
             crate::diagnostics::event("window_hidden_focus_lost");
+            self.trim_recent();
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
         self.was_focused = focused;
@@ -320,6 +339,12 @@ impl MainView {
                 )
             })?;
         }
+        if storage_changed {
+            while self.changes.try_recv().is_ok() {}
+            self.recent = Page::load(&self.db, "", Filter::All).map_err(|e| e.to_string())?;
+            self.total = self.db.count().map_err(|e| e.to_string())?;
+            self.refresh(true);
+        }
         self.restart_services(ctx).map_err(|error| {
             format!(
                 "{}: {error}",
@@ -330,8 +355,6 @@ impl MainView {
             )
         })?;
         self.status = Some(self.tr("设置已保存", "Settings saved").into());
-        self.version = self.db.data_version().unwrap_or_default();
-        self.refresh(true);
         Ok(())
     }
 
@@ -340,8 +363,10 @@ impl MainView {
             self.config.storage_dir.clone(),
             self.config.retention_days,
             self.config.max_items,
+            self.feed.clone(),
+            ctx.clone(),
         )?);
-        let monitor = Monitor::start(&self.config, ctx.clone())?;
+        let monitor = Monitor::start(&self.config, ctx.clone(), self.feed.clone())?;
         self.running.lock().expect("config mutex poisoned").monitor = monitor;
         Ok(())
     }
@@ -380,43 +405,158 @@ impl MainView {
         tr(self.config.language, zh, en)
     }
 
+    fn rows(&self) -> &[RowLite] {
+        self.alternative.as_ref().unwrap_or(&self.recent).rows()
+    }
+
     fn refresh(&mut self, reset: bool) {
-        match self.db.search_previews(&self.effective_query, self.filter) {
-            Ok(rows) => {
-                let old_index = self.selected_index().unwrap_or(0);
-                self.rows = rows;
-                if reset {
-                    self.selected = self.rows.first().map(|row| row.id);
-                    self.scroll_next = Some(0.0);
-                } else if self.selected_index().is_none() {
-                    self.selected = self
-                        .rows
-                        .get(old_index.min(self.rows.len().saturating_sub(1)))
-                        .map(|row| row.id);
+        self.query_generation = self.feed.watch(&self.effective_query);
+        let old_index = self.selected_index().unwrap_or_default();
+        if self.effective_query.is_empty() && self.filter == Filter::All {
+            self.alternative = None;
+        } else {
+            match Page::load(&self.db, &self.effective_query, self.filter) {
+                Ok(page) => self.alternative = Some(page),
+                Err(error) => {
+                    tracing::error!(%error, "history query failed");
+                    self.status = Some(self.tr("读取历史失败", "Unable to load history").into());
+                    return;
                 }
             }
-            Err(error) => {
-                tracing::error!(%error, "history query failed");
-                self.status = Some(self.tr("读取历史失败", "Unable to load history").into());
+        }
+        if reset {
+            self.selected = self.rows().first().map(|row| row.id);
+            self.scroll_next = Some(0.0);
+        } else {
+            self.ensure_selection(old_index);
+        }
+    }
+
+    fn ensure_selection(&mut self, old_index: usize) {
+        if self.selected_index().is_none() {
+            self.selected = self
+                .rows()
+                .get(old_index.min(self.rows().len().saturating_sub(1)))
+                .map(|row| row.id);
+        }
+    }
+
+    fn next_page(&mut self) {
+        let result = if let Some(page) = self.alternative.as_mut() {
+            page.more(&self.db, &self.effective_query, self.filter)
+        } else {
+            self.recent.more(&self.db, "", Filter::All)
+        };
+        if let Err(error) = result {
+            tracing::error!(%error, "next history page failed");
+            self.status = Some(self.tr("读取历史失败", "Unable to load history").into());
+        }
+    }
+
+    fn trim_recent(&mut self) {
+        let before = self.recent.capacity();
+        self.recent.shrink_to_head();
+        if self.alternative.is_none() {
+            self.scroll_next = Some(0.0);
+            self.ensure_selection(0);
+        }
+        if self.recent.capacity() < before {
+            tracing::info!(
+                before,
+                after = self.recent.capacity(),
+                cached = self.recent.rows().len(),
+                "history cache trimmed"
+            );
+        }
+    }
+
+    fn upsert_cache(&mut self, row: RowLite, new_match: bool) {
+        if self.alternative.is_none() {
+            self.recent.upsert(row);
+            return;
+        }
+        self.recent.upsert(row.clone());
+        if let Some(page) = self.alternative.as_mut() {
+            let fits_filter = match self.filter {
+                Filter::All => true,
+                Filter::Favorites => row.favorite(),
+                Filter::Pinned => row.pinned(),
+            };
+            let fits_query = self.effective_query.is_empty()
+                || new_match
+                || page.rows().iter().any(|old| old.id == row.id);
+            if fits_filter && fits_query {
+                page.upsert(row);
+            } else {
+                page.remove(row.id);
             }
         }
     }
 
+    fn receive_changes(&mut self) {
+        let selects_before = self.db.select_count();
+        let old_index = self.selected_index().unwrap_or_default();
+        let mut captures = 0;
+        let mut removed = 0;
+        while let Ok(change) = self.changes.try_recv() {
+            match change {
+                Change::Captured {
+                    value,
+                    matching_query,
+                } => {
+                    self.total = self.total.saturating_add(usize::from(value.inserted));
+                    self.upsert_cache(value.row, matching_query == Some(self.query_generation));
+                    captures += 1;
+                }
+                Change::Removed(ids) => {
+                    self.total = self.total.saturating_sub(ids.len());
+                    self.recent.prune(&ids);
+                    if let Some(page) = &mut self.alternative {
+                        page.prune(&ids);
+                    }
+                    removed += ids.len();
+                }
+            }
+        }
+        if captures > 0 || removed > 0 {
+            tracing::debug!(
+                captures,
+                removed,
+                total = self.total,
+                cached = self.recent.rows().len(),
+                "history writes applied without queries"
+            );
+            if self.perf_trace {
+                tracing::info!(
+                    captures,
+                    removed,
+                    total = self.total,
+                    cached = self.recent.rows().len(),
+                    select_delta = self.db.select_count() - selects_before,
+                    "history event sample"
+                );
+            }
+            self.ensure_selection(old_index);
+        }
+    }
     fn selected_index(&self) -> Option<usize> {
         let id = self.selected?;
-        self.rows.iter().position(|row| row.id == id)
+        self.rows().iter().position(|row| row.id == id)
     }
 
     fn move_selection(&mut self, down: bool) {
-        if self.rows.is_empty() {
+        if self.rows().is_empty() {
             return;
         }
+        if down && self.selected_index() == self.rows().len().checked_sub(1) {
+            self.next_page();
+        }
         let next = match self.selected_index() {
-            Some(i) if down => (i + 1).min(self.rows.len() - 1),
+            Some(i) if down => (i + 1).min(self.rows().len() - 1),
             Some(i) => i.saturating_sub(1),
             None => 0,
         };
-        self.selected = Some(self.rows[next].id);
+        self.selected = Some(self.rows()[next].id);
         if !self.visible.contains(&next) {
             let first = if next >= self.visible.end {
                 next.saturating_sub(self.visible.len().saturating_sub(2))
@@ -428,19 +568,47 @@ impl MainView {
     }
 
     fn execute(&mut self, id: i64, action: RowAction) {
-        let Some(row) = self.rows.iter().find(|row| row.id == id) else {
+        let feed = self.feed.clone();
+        let _order = feed.write_order();
+        self.receive_changes();
+        let Some(mut row) = self.rows().iter().find(|row| row.id == id).cloned() else {
             return;
         };
+        let old_index = self.selected_index().unwrap_or_default();
         self.status = None;
-        let result = match action {
-            RowAction::Favorite => self.db.set_favorite(id, !row.favorite),
-            RowAction::Pin => self.db.set_pinned(id, !row.pinned),
-            RowAction::Delete => self.db.delete(id),
-            RowAction::Preview => self.db.content(id).map(|text| self.full_preview = text),
-            RowAction::Copy | RowAction::Insert => {
-                self.reuse(id, matches!(action, RowAction::Insert))
+        let result = (|| -> crate::config::Result<()> {
+            match action {
+                RowAction::Favorite => {
+                    let value = !row.favorite();
+                    self.db.set_favorite(id, value)?;
+                    row.set_favorite(value);
+                    self.upsert_cache(row, true);
+                }
+                RowAction::Pin => {
+                    let value = !row.pinned();
+                    self.db.set_pinned(id, value)?;
+                    row.set_pinned(value);
+                    self.upsert_cache(row, true);
+                }
+                RowAction::Delete => {
+                    if self.db.delete(id)? {
+                        self.total = self.total.saturating_sub(1);
+                    }
+                    self.recent.remove(id);
+                    if let Some(page) = &mut self.alternative {
+                        page.remove(id);
+                    }
+                }
+                RowAction::Preview => self.full_preview = self.db.content(id)?,
+                RowAction::Copy | RowAction::Insert => {
+                    if let Some(stamp) = self.reuse(id, matches!(action, RowAction::Insert))? {
+                        row.last_used_at = stamp;
+                        self.upsert_cache(row, true);
+                    }
+                }
             }
-        };
+            Ok(())
+        })();
         if let Err(error) = result {
             tracing::error!(%error, "history action failed");
             self.status = Some(
@@ -448,34 +616,36 @@ impl MainView {
                     .into(),
             );
         }
-        self.refresh(false);
+        self.ensure_selection(old_index);
     }
 
-    fn reuse(&mut self, id: i64, insert: bool) -> crate::config::Result<()> {
-        if let Some(text) = self.db.content(id)? {
-            paste::copy(&text)?;
-            self.db.touch(id)?;
-            if insert && self.config.auto_paste {
-                self.target_locked = false;
-                let pinned = crate::instance::is_pinned();
-                let target = if pinned {
-                    paste::previous_window().or(self.target)
-                } else {
-                    self.target
-                };
-                if !paste::paste_to(target, pinned) {
-                    self.status = Some(
-                        self.tr("已复制，请按 Ctrl+V 粘贴", "Copied. Press Ctrl+V to paste.")
-                            .into(),
-                    );
-                }
+    fn reuse(&mut self, id: i64, insert: bool) -> crate::config::Result<Option<i64>> {
+        let Some(text) = self.db.content(id)? else {
+            return Ok(None);
+        };
+        paste::copy(&text)?;
+        let stamp = self.db.touch(id)?;
+        if insert && self.config.auto_paste {
+            self.target_locked = false;
+            let pinned = crate::instance::is_pinned();
+            let target = if pinned {
+                paste::previous_window().or(self.target)
             } else {
-                self.status = Some(self.tr("已复制", "Copied").into());
+                self.target
+            };
+            if !paste::paste_to(target, pinned) {
+                self.status = Some(
+                    self.tr("已复制，请按 Ctrl+V 粘贴", "Copied. Press Ctrl+V to paste.")
+                        .into(),
+                );
+            } else if !pinned {
+                self.trim_recent();
             }
+        } else {
+            self.status = Some(self.tr("已复制", "Copied").into());
         }
-        Ok(())
+        Ok(Some(stamp))
     }
-
     fn commands(&mut self, ctx: &Context) {
         for command in keys(ctx) {
             match command {
@@ -505,6 +675,7 @@ impl MainView {
     }
 
     fn close_history(&mut self, ctx: &Context) {
+        self.trim_recent();
         crate::instance::set_pinned(false);
         crate::instance::hide_own_window();
         self.settings = None;
@@ -629,7 +800,10 @@ impl MainView {
                 bottom: 4,
             }))
             .show(ctx, |ui| {
-                if self.rows.is_empty() {
+                if self.rows().is_empty() {
+                    self.next_page();
+                }
+                if self.rows().is_empty() {
                     ui.centered_and_justified(|ui| {
                         let message = if !self.effective_query.is_empty() {
                             self.tr("没有匹配的记录", "No matching clips")
@@ -658,11 +832,12 @@ impl MainView {
                 }
                 let mut action = None;
                 let mut hovered = None;
-                let gutter_extra = index_gutter_extra(self.rows.len());
-                let list = area.show_rows(ui, ROW, self.rows.len(), |ui, range| {
+                let gutter_extra = index_gutter_extra(self.total);
+                let rows = self.alternative.as_ref().unwrap_or(&self.recent).rows();
+                let list = area.show_rows(ui, ROW, rows.len(), |ui, range| {
                     self.visible = range.clone();
                     for index in range {
-                        let row = &self.rows[index];
+                        let row = &rows[index];
                         let chosen = self.selected == Some(row.id);
                         let (hover, event) = render_row(
                             ui,
@@ -702,6 +877,9 @@ impl MainView {
                 if let Some((id, action)) = action {
                     self.selected = Some(id);
                     self.execute(id, action);
+                }
+                if self.visible.end.saturating_add(10) >= self.rows().len() {
+                    self.next_page();
                 }
             });
         let stroke = Stroke::new(1.0_f32, p.border);
@@ -778,6 +956,12 @@ impl eframe::App for MainView {
             None => {}
         }
         self.handle_blur(ctx);
+        let visible = crate::instance::is_own_window_visible();
+        if self.native_visible && !visible {
+            self.trim_recent();
+        }
+        self.native_visible = visible;
+        self.receive_changes();
         if self.settings.is_some() {
             self.settings_view(ctx);
             return;
@@ -793,16 +977,9 @@ impl eframe::App for MainView {
             self.effective_query = self.query.clone();
             self.refresh(true);
         }
-        if now >= self.next_check {
-            self.next_check = now + DB_CHECK;
-            if let Ok(version) = self.db.data_version()
-                && version != self.version
-            {
-                self.version = version;
-                self.refresh(false);
-            }
+        if visible {
+            ctx.request_repaint_after(Duration::from_secs(60));
         }
-        ctx.request_repaint_after(self.next_check.saturating_duration_since(now));
         if crate::instance::is_passive() && self.config.hide_on_blur {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -857,7 +1034,7 @@ fn index_gutter_extra(total: usize) -> f32 {
 
 fn render_row(
     ui: &mut Ui,
-    row: &Clip,
+    row: &RowLite,
     index: usize,
     gutter_extra: f32,
     selected: bool,
@@ -870,12 +1047,12 @@ fn render_row(
         .clicked_by(egui::PointerButton::Primary)
         .then_some(RowAction::Insert);
     state.context_menu(|ui| {
-        let favorite = if row.favorite {
+        let favorite = if row.favorite() {
             tr(language, "取消收藏", "Remove favorite")
         } else {
             tr(language, "收藏", "Favorite")
         };
-        let pin = if row.pinned {
+        let pin = if row.pinned() {
             tr(language, "取消置顶", "Unpin record")
         } else {
             tr(language, "置顶记录", "Pin record")
@@ -929,9 +1106,9 @@ fn render_row(
         vec2(21.0, 20.0),
     );
     painter.rect_filled(badge, 4, p.hover);
-    let symbol = if row.pinned {
+    let symbol = if row.pinned() {
         "\u{e718}"
-    } else if row.favorite {
+    } else if row.favorite() {
         "\u{e735}"
     } else {
         "\u{e8a5}"
@@ -941,7 +1118,7 @@ fn render_row(
         Align2::CENTER_CENTER,
         symbol,
         FontId::new(11.0, icons()),
-        if row.pinned || row.favorite {
+        if row.pinned() || row.favorite() {
             ACCENT
         } else {
             p.muted
@@ -956,7 +1133,7 @@ fn render_row(
             rect.bottom() - 1.0,
         ),
     );
-    let galley = egui::WidgetText::from(RichText::new(preview(&row.content)).size(14.0))
+    let galley = egui::WidgetText::from(RichText::new(row.preview.as_ref()).size(14.0))
         .into_galley(
             ui,
             Some(egui::TextWrapMode::Truncate),
@@ -1040,14 +1217,6 @@ fn paint_hover_preview(ctx: &Context, rect: Rect, viewport: Rect, text: &str, p:
     painter.galley(pos2(rect.left(), top), galley, p.ink);
 }
 
-fn preview(text: &str) -> String {
-    let mut flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.is_empty() {
-        flat.push('·');
-    }
-    flat
-}
-
 fn relative_time(ms: i64, lang: Language) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1073,6 +1242,105 @@ fn tr<'a>(lang: Language, zh: &'a str, en: &'a str) -> &'a str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn returning_to_all_keeps_the_hot_cache_and_local_actions_skip_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        for i in 0..125 {
+            db.capture(&format!("Fixture record {i}"), "fixture")
+                .unwrap();
+        }
+        let config = Config::defaults(dir.path().to_path_buf());
+        let mut view = MainView::new(Store::system().unwrap(), config, db, None).unwrap();
+        let id = view.rows()[0].id;
+        let first = view.db.select_count();
+        assert_eq!(first, 2);
+        view.execute(id, RowAction::Favorite);
+        view.execute(id, RowAction::Pin);
+        assert_eq!(view.db.select_count(), first);
+        view.filter = Filter::Favorites;
+        view.refresh(true);
+        assert!(view.alternative.is_some());
+        assert_eq!(view.rows().len(), 1);
+        assert_eq!(view.rows()[0].id, id);
+        assert_eq!(view.db.select_count(), first + 1);
+        view.filter = Filter::All;
+        view.refresh(true);
+        assert!(view.alternative.is_none());
+        assert_eq!(view.rows().len(), crate::db::PAGE_SIZE);
+        assert_eq!(view.rows()[0].id, id);
+        view.execute(id, RowAction::Delete);
+        assert_eq!(view.db.select_count(), first + 1);
+        assert_eq!(view.total, 124);
+        assert!(view.rows().iter().all(|row| row.id != id));
+    }
+
+    #[test]
+    fn new_search_result_matches_the_full_clip_before_preview_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let config = Config::defaults(dir.path().to_path_buf());
+        let mut view = MainView::new(Store::system().unwrap(), config, db, None).unwrap();
+        view.effective_query = "needle%_".into();
+        view.refresh(true);
+        let before = view.db.select_count();
+        let raw = format!("{}Needle%_", "x".repeat(420));
+        let capture = view.db.capture_row(&raw, "fixture").unwrap();
+        assert!(!capture.row.preview.contains("Needle"));
+        assert!(view.feed.captured(capture, &raw));
+        view.receive_changes();
+        assert_eq!(view.rows().len(), 1);
+        assert_eq!(view.db.select_count(), before);
+    }
+    #[test]
+    #[ignore = "requires isolated Windows clipboard and monitor"]
+    fn twenty_external_copies_change_the_hot_page_without_a_read_query() {
+        assert_eq!(std::env::var("CLIPRUST_ISOLATED_TEST").as_deref(), Ok("1"));
+        let fixture = tempfile::tempdir().unwrap();
+        let db = Database::open(fixture.path()).unwrap();
+        for i in 0..75 {
+            db.capture(&format!("Original {i}"), "fixture").unwrap();
+        }
+        let config = Config::defaults(fixture.path().to_path_buf());
+        let mut view = MainView::new(Store::system().unwrap(), config.clone(), db, None).unwrap();
+        let _monitor = Monitor::start(&config, Context::default(), view.feed.clone())
+            .unwrap()
+            .unwrap();
+        let before = view.db.select_count();
+        for i in 1..=20 {
+            // A distinct process is essential: the monitor excludes self-owned text.
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "paste::tests::external_copy_child"])
+                .env(
+                    "CLIPRUST_COPY_FIXTURE_TEXT",
+                    format!("P2 original Clipboard copy {i:02}"),
+                )
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success(),
+                "external fixture write {i} failed: {}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while view.total < 75 + i && Instant::now() < deadline {
+                view.receive_changes();
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            assert_eq!(view.total, 75 + i);
+        }
+        assert_eq!(view.db.select_count(), before);
+        assert_eq!(view.db.count().unwrap(), 95);
+        assert_eq!(view.rows().len(), crate::db::PAGE_SIZE);
+        assert_eq!(
+            view.rows()[0].preview.as_ref(),
+            "P2 original Clipboard copy 20"
+        );
+        println!(
+            "P2: 20 real clipboard notifications, 20 new rows, 0 extra SELECTs, cached={}",
+            view.rows().len()
+        );
+    }
     #[test]
     fn all_shortcuts_dispatch() {
         let ctx = Context::default();
@@ -1111,8 +1379,9 @@ mod tests {
         let id = db.capture(text, "fixture").unwrap();
         let mut config = Config::defaults(fixture.path().to_path_buf());
         config.auto_paste = false;
-        let mut view = MainView::new(Store::system().unwrap(), config, None, db, None);
+        let mut view = MainView::new(Store::system().unwrap(), config, db, None).unwrap();
         let ctx = Context::default();
+        let before = view.rows()[0].last_used_at;
         let input = egui::RawInput {
             events: vec![egui::Event::Key {
                 key: Key::Enter,
@@ -1126,7 +1395,7 @@ mod tests {
         let _ = ctx.run(input, |ctx| view.commands(ctx));
         assert_eq!(view.status.as_deref(), Some("已复制"));
         assert_eq!(view.db.content(id).unwrap().as_deref(), Some(text));
-        assert!(view.rows[0].last_used_at > view.rows[0].created_at);
+        assert!(view.rows()[0].last_used_at > before);
         paste::tests::assert_clipboard(text);
     }
 
@@ -1149,7 +1418,7 @@ mod tests {
         let id = db.capture(text, "fixture").unwrap();
         let mut cfg = Config::defaults(fixture.path().to_path_buf());
         cfg.auto_paste = false;
-        let mut view = MainView::new(Store::system().unwrap(), cfg, None, db, None);
+        let mut view = MainView::new(Store::system().unwrap(), cfg, db, None).unwrap();
         let action = click_row(pos2(120.0, 20.0), egui::PointerButton::Primary)
             .0
             .unwrap();
@@ -1163,7 +1432,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path()).unwrap();
         db.capture("A fixed row", "WeChat.exe").unwrap();
-        let rows = db.search("", Filter::All).unwrap();
+        let rows = db.page("", Filter::All, None).unwrap();
         let ctx = Context::default();
         crate::theme::install_fonts(&ctx);
         let mut positions = Vec::new();
@@ -1224,7 +1493,7 @@ mod tests {
         let db = Database::open(fixture.path()).unwrap();
         db.capture("click me", "fixture").unwrap();
         let cfg = Config::defaults(fixture.path().to_path_buf());
-        let view = MainView::new(Store::system().unwrap(), cfg, None, db, None);
+        let view = MainView::new(Store::system().unwrap(), cfg, db, None).unwrap();
         let ctx = Context::default();
         crate::theme::install_fonts(&ctx);
         let mut action = None;
@@ -1250,7 +1519,7 @@ mod tests {
                     CentralPanel::default().show(ctx, |ui| {
                         action = render_row(
                             ui,
-                            &view.rows[0],
+                            &view.rows()[0],
                             0,
                             0.0,
                             false,
@@ -1273,7 +1542,7 @@ mod tests {
                 .unwrap();
         }
         let config = Config::defaults(fixture.path().to_path_buf());
-        let mut view = MainView::new(Store::system().unwrap(), config, None, db, None);
+        let mut view = MainView::new(Store::system().unwrap(), config, db, None).unwrap();
         let ctx = Context::default();
         crate::theme::install_fonts(&ctx);
         let frame = || egui::RawInput {
@@ -1281,17 +1550,12 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run(frame(), |ctx| view.render(ctx));
-        assert_eq!(view.rows.len(), 5000);
+        assert_eq!(view.rows().len(), crate::db::PAGE_SIZE);
         assert_eq!(view.visible.start, 0);
         assert!(view.visible.len() < 20);
-        view.scroll_next = Some(ROW * 2500.0);
+        view.scroll_next = Some(ROW * 49.0);
         let _ = ctx.run(frame(), |ctx| view.render(ctx));
-        assert!(view.visible.start >= 2499 && view.visible.len() < 20);
-    }
-
-    #[test]
-    fn previews_are_one_line_and_keep_chinese_and_emoji() {
-        assert_eq!(preview("中文😀\r\n第二行\t末尾"), "中文😀 第二行 末尾");
-        assert!(!preview(&"文字😀\n".repeat(500)).contains('\n'));
+        assert!(view.visible.start > 30 && view.visible.len() < 20);
+        assert_eq!(view.rows().len(), 100);
     }
 }

@@ -1,5 +1,6 @@
 use crate::{
     config::{Config, Result, Store},
+    history::Feed,
     monitor::Monitor,
 };
 use eframe::egui::Context;
@@ -11,14 +12,16 @@ pub struct RunningConfig {
     pub store: Store,
     pub config: Config,
     pub monitor: Option<Monitor>,
+    pub changes: Feed,
 }
 
 impl RunningConfig {
-    pub fn new(store: Store, config: Config, monitor: Option<Monitor>) -> SharedConfig {
+    pub fn new(store: Store, config: Config, changes: Feed) -> SharedConfig {
         Arc::new(Mutex::new(Self {
             store,
             config,
-            monitor,
+            monitor: None,
+            changes,
         }))
     }
 
@@ -28,7 +31,7 @@ impl RunningConfig {
         let mut next = old.clone();
         next.listen_enabled = !old.listen_enabled;
         if next.listen_enabled {
-            let monitor = Monitor::start(&next, ctx.clone())?;
+            let monitor = Monitor::start(&next, ctx.clone(), self.changes.clone())?;
             self.store.save(next.clone())?;
             self.monitor = monitor;
         } else {
