@@ -38,6 +38,7 @@ enum Command {
 #[derive(Clone, Copy)]
 enum RowAction {
     Copy,
+    Preview,
     Insert,
     Favorite,
     Pin,
@@ -68,6 +69,8 @@ pub struct MainView {
     selected: Option<i64>,
     visible: Range<usize>,
     scroll_next: Option<f32>,
+    hover_text: Option<(i64, String)>,
+    full_preview: Option<String>,
     target: Option<paste::Target>,
     target_locked: bool,
     status: Option<String>,
@@ -105,6 +108,8 @@ impl MainView {
             selected: None,
             visible: 0..0,
             scroll_next: None,
+            hover_text: None,
+            full_preview: None,
             target,
             target_locked: false,
             status: None,
@@ -431,6 +436,7 @@ impl MainView {
             RowAction::Favorite => self.db.set_favorite(id, !row.favorite),
             RowAction::Pin => self.db.set_pinned(id, !row.pinned),
             RowAction::Delete => self.db.delete(id),
+            RowAction::Preview => self.db.content(id).map(|text| self.full_preview = text),
             RowAction::Copy | RowAction::Insert => {
                 self.reuse(id, matches!(action, RowAction::Insert))
             }
@@ -502,6 +508,8 @@ impl MainView {
         crate::instance::set_pinned(false);
         crate::instance::hide_own_window();
         self.settings = None;
+        self.full_preview = None;
+        self.hover_text = None;
         self.target_locked = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
     }
@@ -641,14 +649,14 @@ impl MainView {
                     area = area.vertical_scroll_offset(offset);
                 }
                 let mut action = None;
-                let mut clicked = None;
+                let mut hovered = None;
                 let gutter_extra = index_gutter_extra(self.rows.len());
-                area.show_rows(ui, ROW, self.rows.len(), |ui, range| {
+                let list = area.show_rows(ui, ROW, self.rows.len(), |ui, range| {
                     self.visible = range.clone();
                     for index in range {
                         let row = &self.rows[index];
                         let chosen = self.selected == Some(row.id);
-                        let (hit, event) = render_row(
+                        let (hover, event) = render_row(
                             ui,
                             row,
                             index,
@@ -657,16 +665,31 @@ impl MainView {
                             &p,
                             self.config.language,
                         );
-                        if hit {
-                            clicked = Some(row.id);
+                        if let Some(rect) = hover {
+                            hovered = Some((row.id, rect));
                         }
                         if let Some(event) = event {
                             action = Some((row.id, event));
                         }
                     }
                 });
-                if let Some(id) = clicked {
-                    self.selected = Some(id);
+                if let Some((id, rect)) = hovered
+                    && action.is_none()
+                    && self.full_preview.is_none()
+                    && !egui::Popup::is_any_open(ctx)
+                {
+                    if self
+                        .hover_text
+                        .as_ref()
+                        .is_none_or(|(cached, _)| *cached != id)
+                    {
+                        self.hover_text = self.db.content(id).ok().flatten().map(|text| (id, text));
+                    }
+                    if let Some((_, text)) = &self.hover_text {
+                        paint_hover_preview(ctx, rect, list.inner_rect, text, &p);
+                    }
+                } else {
+                    self.hover_text = None;
                 }
                 if let Some((id, action)) = action {
                     self.selected = Some(id);
@@ -680,8 +703,26 @@ impl MainView {
             Id::new("window-edge"),
         ))
         .rect_stroke(screen, 0.0, stroke, StrokeKind::Inside);
+        self.render_full_preview(ctx);
     }
 
+    fn render_full_preview(&mut self, ctx: &Context) {
+        let Some(mut text) = self.full_preview.as_deref() else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new(self.tr("全文预览", "Full text"))
+            .open(&mut open)
+            .default_width(320.0)
+            .max_height((ctx.content_rect().height() - 70.0).max(100.0))
+            .vscroll(true)
+            .show(ctx, |ui| {
+                ui.add(TextEdit::multiline(&mut text).desired_width(f32::INFINITY));
+            });
+        if !open {
+            self.full_preview = None;
+        }
+    }
     fn remember_window(&mut self, ctx: &Context) {
         ctx.input(|input| {
             let window = input.viewport();
@@ -757,7 +798,13 @@ impl eframe::App for MainView {
         if crate::instance::is_passive() && self.config.hide_on_blur {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        self.commands(ctx);
+        if self.full_preview.is_some()
+            && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.full_preview = None;
+        } else if self.full_preview.is_none() {
+            self.commands(ctx);
+        }
         self.render(ctx);
     }
 
@@ -808,13 +855,40 @@ fn render_row(
     selected: bool,
     p: &Palette,
     language: Language,
-) -> (bool, Option<RowAction>) {
+) -> (Option<Rect>, Option<RowAction>) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
     let state = ui.interact(rect, Id::new(("clip", row.id)), Sense::click());
-    let hovered = ui
-        .ctx()
-        .pointer_hover_pos()
-        .is_some_and(|pos| rect.contains(pos));
+    let mut action = state
+        .clicked_by(egui::PointerButton::Primary)
+        .then_some(RowAction::Insert);
+    state.context_menu(|ui| {
+        let favorite = if row.favorite {
+            tr(language, "取消收藏", "Remove favorite")
+        } else {
+            tr(language, "收藏", "Favorite")
+        };
+        let pin = if row.pinned {
+            tr(language, "取消置顶", "Unpin record")
+        } else {
+            tr(language, "置顶记录", "Pin record")
+        };
+        for (label, command) in [
+            (tr(language, "复制", "Copy"), RowAction::Copy),
+            (favorite, RowAction::Favorite),
+            (pin, RowAction::Pin),
+            (
+                tr(language, "查看全文", "View full text"),
+                RowAction::Preview,
+            ),
+            (tr(language, "删除", "Delete"), RowAction::Delete),
+        ] {
+            if ui.button(label).clicked() {
+                action = Some(command);
+                ui.close();
+            }
+        }
+    });
+    let hovered = state.hovered() && !state.context_menu_opened();
     let painter = ui.painter();
     if selected || hovered {
         painter.rect_filled(
@@ -865,15 +939,15 @@ fn render_row(
             p.muted
         },
     );
-    let tail = if hovered { 104.0 } else { 84.0 };
+    let left = rect.left() + 52.0 + gutter_extra;
+    let tail = if hovered { 0.0 } else { 84.0 };
     let content = Rect::from_min_max(
-        pos2(rect.left() + 52.0 + gutter_extra, rect.top() + 1.0),
+        pos2(left, rect.top() + 1.0),
         pos2(
-            (rect.right() - tail - 8.0).max(rect.left() + 53.0 + gutter_extra),
+            (rect.right() - tail - 8.0).max(left + 1.0),
             rect.bottom() - 1.0,
         ),
     );
-    // The row owns pointer interaction; painting the text avoids a nested UI covering it.
     let galley = egui::WidgetText::from(RichText::new(preview(&row.content)).size(14.0))
         .into_galley(
             ui,
@@ -886,51 +960,7 @@ fn render_row(
         galley,
         p.ink,
     );
-    let mut action = state.clicked().then_some(RowAction::Insert);
-    if hovered {
-        for (slot, (glyph, hint, event)) in [
-            ("\u{e8c8}", tr(language, "复制", "Copy"), RowAction::Copy),
-            (
-                if row.favorite { "\u{e735}" } else { "\u{e734}" },
-                tr(language, "收藏", "Favorite"),
-                RowAction::Favorite,
-            ),
-            ("\u{e718}", tr(language, "置顶", "Pin"), RowAction::Pin),
-            (
-                "\u{e74d}",
-                tr(language, "删除", "Delete"),
-                RowAction::Delete,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let area = Rect::from_min_size(
-                pos2(
-                    rect.right() - 103.0 + slot as f32 * 24.0,
-                    rect.center().y - 12.5,
-                ),
-                vec2(23.0, 25.0),
-            );
-            // Register hit targets without advancing the list layout.
-            let b = ui
-                .interact(area, Id::new(("clip-action", row.id, slot)), Sense::click())
-                .on_hover_text(hint);
-            if b.hovered() || b.has_focus() {
-                painter.rect_filled(area, 4, p.selected);
-            }
-            painter.text(
-                area.center(),
-                Align2::CENTER_CENTER,
-                glyph,
-                FontId::new(12.0, icons()),
-                p.ink,
-            );
-            if b.clicked() {
-                action = Some(event);
-            }
-        }
-    } else {
+    if !hovered {
         painter.text(
             pos2(rect.right() - 8.0, rect.center().y),
             Align2::RIGHT_CENTER,
@@ -939,7 +969,67 @@ fn render_row(
             p.muted,
         );
     }
-    (state.clicked(), action)
+    (hovered.then_some(content), action)
+}
+
+fn wrap_hover_text(
+    painter: &egui::Painter,
+    text: &str,
+    width: f32,
+    rows: usize,
+    color: egui::Color32,
+) -> std::sync::Arc<egui::Galley> {
+    // Shape only as much text as the hover card could show. The context menu opens
+    // the original without this bound, including for very large clipboard entries.
+    let end = text.floor_char_boundary(8192);
+    let mut snippet = text[..end].replace("\r\n", "\n").replace('\r', "\n");
+    if end < text.len() {
+        snippet.push('…');
+    }
+    let mut job = egui::text::LayoutJob::simple(snippet, FontId::proportional(14.0), color, width);
+    job.wrap.max_rows = rows;
+    painter.layout_job(job)
+}
+
+fn paint_hover_preview(ctx: &Context, rect: Rect, viewport: Rect, text: &str, p: &Palette) {
+    let painter = ctx
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            Id::new("history-hover-preview"),
+        ))
+        .with_clip_rect(viewport);
+    let below = viewport.bottom() - rect.top();
+    let above = rect.bottom() - viewport.top();
+    let line = ctx.fonts_mut(|f| f.row_height(&FontId::proportional(14.0)));
+    let max_rows = ((above.max(below) - 8.0) / line).floor().max(1.0) as usize;
+    let galley = wrap_hover_text(&painter, text, rect.width(), max_rows, p.ink);
+    let height = galley.size().y;
+    let multiline = galley.rows.len() > 1;
+    let top = if !multiline {
+        rect.center().y - height * 0.5
+    } else if height + 8.0 <= below || below >= above {
+        rect.top() + 4.0
+    } else {
+        rect.bottom() - height - 4.0
+    };
+    let card = if multiline {
+        Rect::from_min_max(
+            pos2(rect.left() - 4.0, top - 4.0),
+            pos2(rect.right() + 4.0, top + height + 4.0),
+        )
+    } else {
+        rect
+    };
+    painter.rect_filled(card, if multiline { 4.0 } else { 0.0 }, p.hover);
+    if multiline {
+        painter.rect_stroke(
+            card,
+            4.0,
+            Stroke::new(1.0_f32, p.border),
+            StrokeKind::Inside,
+        );
+    }
+    painter.galley(pos2(rect.left(), top), galley, p.ink);
 }
 
 fn preview(text: &str) -> String {
@@ -1033,17 +1123,14 @@ mod tests {
     }
 
     #[test]
-    fn row_body_and_copy_button_dispatch_separate_actions() {
-        assert!(matches!(
-            click_row(pos2(120.0, 20.0)),
-            Some(RowAction::Insert)
-        ));
-        assert!(matches!(
-            click_row(pos2(380.0, 20.0)),
-            Some(RowAction::Copy)
-        ));
+    fn left_click_pastes_and_right_click_only_opens_menu() {
+        let (action, menu) = click_row(pos2(120.0, 20.0), egui::PointerButton::Primary);
+        assert!(matches!(action, Some(RowAction::Insert)));
+        assert!(!menu);
+        let (action, menu) = click_row(pos2(120.0, 20.0), egui::PointerButton::Secondary);
+        assert!(action.is_none());
+        assert!(menu);
     }
-
     #[test]
     #[ignore = "requires the isolated clipboard fixture"]
     fn single_click_copies_full_unicode_when_auto_paste_is_off() {
@@ -1055,7 +1142,9 @@ mod tests {
         let mut cfg = Config::defaults(fixture.path().to_path_buf());
         cfg.auto_paste = false;
         let mut view = MainView::new(Store::system().unwrap(), cfg, None, db, None);
-        let action = click_row(pos2(120.0, 20.0)).unwrap();
+        let action = click_row(pos2(120.0, 20.0), egui::PointerButton::Primary)
+            .0
+            .unwrap();
         view.execute(id, action);
         assert_eq!(view.status.as_deref(), Some("已复制"));
         paste::tests::assert_clipboard(text);
@@ -1100,13 +1189,29 @@ mod tests {
         );
     }
     #[test]
+    fn hover_preview_wraps_full_text_and_keeps_line_breaks() {
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        let text = "First line that must wrap at this width.\r\n下一行 🙂";
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let galley = wrap_hover_text(&painter, text, 130.0, 20, egui::Color32::WHITE);
+            assert_eq!(
+                galley.job.text,
+                "First line that must wrap at this width.\n下一行 🙂"
+            );
+            assert!(galley.rows.len() >= 3);
+            assert!(!galley.elided);
+        });
+    }
+    #[test]
     fn compact_index_gutter_keeps_room_for_larger_history() {
         assert_eq!(index_gutter_extra(0), 0.0);
         assert_eq!(index_gutter_extra(999), 0.0);
         assert_eq!(index_gutter_extra(1_000), 6.5);
         assert_eq!(index_gutter_extra(100_000), 19.5);
     }
-    fn click_row(pos: egui::Pos2) -> Option<RowAction> {
+    fn click_row(pos: egui::Pos2, button: egui::PointerButton) -> (Option<RowAction>, bool) {
         let fixture = tempfile::tempdir().unwrap();
         let db = Database::open(fixture.path()).unwrap();
         db.capture("click me", "fixture").unwrap();
@@ -1117,7 +1222,7 @@ mod tests {
         let mut action = None;
         let click = |pressed| egui::Event::PointerButton {
             pos,
-            button: egui::PointerButton::Primary,
+            button,
             pressed,
             modifiers: egui::Modifiers::NONE,
         };
@@ -1149,7 +1254,7 @@ mod tests {
                 },
             );
         }
-        action
+        (action, egui::Popup::is_any_open(&ctx))
     }
     #[test]
     fn render_5000_rows_builds_only_visible_rows() {
