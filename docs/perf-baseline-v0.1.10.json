@@ -1,0 +1,51 @@
+[
+  {
+    "RecordedAt": "2026-12-06T19:51:47.9569751+08:00",
+    "Records": 5000,
+    "SHA256": "94E056BAC6D7670D18528563766571F6AABBA4108DE1206215D263889BA7BD92",
+    "HiddenTargetSeconds": 60,
+    "ProcessId": 41996,
+    "FirstFrameMilliseconds": 743.34,
+    "Visible": {
+      "WorkingSetBytes": 559595520,
+      "PrivateBytes": 546594816,
+      "CpuMilliseconds": 343.75
+    },
+    "Hidden": {
+      "WorkingSetBytes": 559357952,
+      "PrivateBytes": 546463744,
+      "CpuMilliseconds": 59000.0
+    },
+    "HiddenElapsedMilliseconds": 60010.91,
+    "HiddenCpuDeltaMilliseconds": 58640.625,
+    "SummonMilliseconds": 300.33,
+    "Success": true,
+    "SearchProcessId": 91236,
+    "SearchMilliseconds": 582.83,
+    "SearchQuery": "P1NeedleNoMatch"
+  },
+  {
+    "RecordedAt": "2026-12-06T19:56:16.3152279+08:00",
+    "Records": 100000,
+    "SHA256": "94E056BAC6D7670D18528563766571F6AABBA4108DE1206215D263889BA7BD92",
+    "HiddenTargetSeconds": 60,
+    "ProcessId": 85444,
+    "FirstFrameMilliseconds": 989.29,
+    "Visible": {
+      "WorkingSetBytes": 598269952,
+      "PrivateBytes": 588906496,
+      "CpuMilliseconds": 562.5
+    },
+    "Hidden": {
+      "WorkingSetBytes": 598106112,
+      "PrivateBytes": 588779520,
+      "CpuMilliseconds": 59500.0
+    },
+    "HiddenElapsedMilliseconds": 60014.15,
+    "HiddenCpuDeltaMilliseconds": 58937.5,
+    "SummonMilliseconds": 300.63,
+    "SearchMilliseconds": 575.08,
+    "SearchQuery": "P1NeedleNoMatch",
+    "Success": true
+  }
+]
