@@ -4,7 +4,7 @@ use crate::tray::{Action as TrayAction, Tray};
 use crate::{
     config::{Config, Language, Store, Window},
     db::{CleanupWorker, Clip, Database, Filter},
-    hotkey::{Action as HotkeyAction, Hotkeys, Shortcut},
+    hotkey::{Action as HotkeyAction, Hotkeys, Invocation, Shortcut},
     monitor::Monitor,
     paste, system_settings,
     theme::{self, ACCENT, Palette, icons},
@@ -162,7 +162,7 @@ impl MainView {
                     if target.is_some() {
                         self.target = target;
                     }
-                    self.focus_search(ctx);
+                    self.show_passive(ctx);
                 }
                 TrayAction::Settings => {
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
@@ -179,15 +179,17 @@ impl MainView {
         }
     }
 
-    fn focus_search(&self, ctx: &Context) {
+    fn show_passive(&self, ctx: &Context) {
         // Win32 shows the HWND immediately; keep winit's visibility state in sync.
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-        ctx.memory_mut(|mem| mem.request_focus(Id::new(SEARCH)));
     }
 
     fn handle_blur(&mut self, ctx: &Context) {
         let focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
-        if self.was_focused && !focused && self.config.hide_on_blur && self.settings.is_none() {
+        if (self.was_focused && !focused || crate::instance::passive_owner_changed())
+            && self.config.hide_on_blur
+            && self.settings.is_none()
+        {
             crate::diagnostics::event("window_hidden_focus_lost");
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
@@ -195,6 +197,7 @@ impl MainView {
     }
 
     fn open_settings(&mut self) {
+        crate::instance::activate_for_input();
         self.settings = Some(Draft::new(self.config.clone()));
     }
 
@@ -541,6 +544,10 @@ impl MainView {
                         .hint_text(hint)
                         .font(FontId::proportional(14.0)),
                 );
+                if response.clicked() && crate::instance::is_passive() {
+                    crate::instance::activate_for_input();
+                    response.request_focus();
+                }
                 if response.changed() {
                     self.debounce = Some(Instant::now() + DEBOUNCE);
                     ctx.request_repaint_after(DEBOUNCE);
@@ -657,14 +664,18 @@ impl eframe::App for MainView {
         }
         self.remember_window(ctx);
         self.tray_actions(ctx);
-        self.handle_blur(ctx);
-        if let Some(target) = self.hotkeys.as_ref().and_then(Hotkeys::previous_target) {
-            self.target_locked |= target.is_some();
-            if target.is_some() {
-                self.target = target;
+        match self.hotkeys.as_ref().and_then(Hotkeys::invocation) {
+            Some(Invocation::Show(target)) => {
+                self.target_locked = target.is_some();
+                if target.is_some() {
+                    self.target = target;
+                }
+                self.show_passive(ctx);
             }
-            self.focus_search(ctx);
+            Some(Invocation::Hide) => ctx.send_viewport_cmd(ViewportCommand::Visible(false)),
+            None => {}
         }
+        self.handle_blur(ctx);
         if self.settings.is_some() {
             self.settings_view(ctx);
             return;
@@ -690,6 +701,9 @@ impl eframe::App for MainView {
             }
         }
         ctx.request_repaint_after(self.next_check.saturating_duration_since(now));
+        if crate::instance::is_passive() && self.config.hide_on_blur {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         self.commands(ctx);
         self.render(ctx);
     }

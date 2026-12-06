@@ -48,6 +48,7 @@ fn run() -> config::Result<()> {
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([config.window.width, config.window.height])
         .with_min_inner_size([320.0, 300.0])
+        .with_active(false)
         .with_icon(icon)
         .with_decorations(config.show_title_bar)
         .with_resizable(true);

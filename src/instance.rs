@@ -1,12 +1,19 @@
-use std::{io, ptr, thread, time::Duration};
+use std::{
+    io, ptr,
+    sync::atomic::{AtomicBool, AtomicIsize, Ordering},
+    thread,
+    time::Duration,
+};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, RECT},
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
     System::Threading::CreateMutexW,
     UI::WindowsAndMessaging::{
-        FindWindowW, GetWindowRect, GetWindowThreadProcessId, IsIconic, MB_ICONERROR,
-        MB_ICONWARNING, MessageBoxW, SW_RESTORE, SW_SHOW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-        SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
+        FindWindowW, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+        GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible,
+        MB_ICONERROR, MB_ICONWARNING, MessageBoxW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WS_EX_NOACTIVATE,
     },
 };
 
@@ -34,14 +41,9 @@ impl Instance {
             for _ in 0..100 {
                 let window = unsafe { FindWindowW(ptr::null(), title.as_ptr()) };
                 if !window.is_null() {
+                    // The existing window applies its own non-activating policy.
                     unsafe {
-                        let show = if IsIconic(window) != 0 {
-                            SW_RESTORE
-                        } else {
-                            SW_SHOW
-                        };
-                        ShowWindowAsync(window, show);
-                        SetForegroundWindow(window);
+                        ShowWindowAsync(window, SW_SHOWNOACTIVATE);
                     }
                     break;
                 }
@@ -99,28 +101,108 @@ pub fn own_window() -> HWND {
     }
 }
 
-pub fn reveal_own_window() {
-    let window = own_window();
-    if !window.is_null() {
-        unsafe {
-            ShowWindowAsync(
-                window,
-                if IsIconic(window) != 0 {
-                    SW_RESTORE
-                } else {
-                    SW_SHOW
-                },
-            );
-            SetForegroundWindow(window);
-        }
+static PASSIVE: AtomicBool = AtomicBool::new(true);
+static OWNER: AtomicIsize = AtomicIsize::new(0);
+
+pub fn is_passive() -> bool {
+    PASSIVE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_no_activate(window: HWND, passive: bool) {
+    unsafe {
+        let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        let flag = WS_EX_NOACTIVATE as isize;
+        SetWindowLongPtrW(
+            window,
+            GWL_EXSTYLE,
+            if passive { style | flag } else { style & !flag },
+        );
     }
 }
 
+pub fn activate_for_input() {
+    let window = own_window();
+    if window.is_null() {
+        return;
+    }
+    PASSIVE.store(false, Ordering::Relaxed);
+    set_no_activate(window, false);
+    unsafe {
+        SetWindowPos(
+            window,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        SetForegroundWindow(window);
+    }
+}
+
+pub fn passive_owner_changed() -> bool {
+    let owner = OWNER.load(Ordering::Relaxed);
+    let window = own_window();
+    is_passive()
+        && owner != 0
+        && !window.is_null()
+        && unsafe { IsWindowVisible(window) != 0 && GetForegroundWindow() as isize != owner }
+}
+
+pub fn toggle_from_hotkey() -> bool {
+    let window = own_window();
+    let foreground = unsafe { GetForegroundWindow() } as isize;
+    if !window.is_null()
+        && is_passive()
+        && foreground != 0
+        && OWNER.load(Ordering::Relaxed) == foreground
+        && unsafe { IsWindowVisible(window) } != 0
+    {
+        unsafe {
+            ShowWindowAsync(window, SW_HIDE);
+        }
+        return false;
+    }
+    summon_own_window();
+    true
+}
+
+pub fn reveal_own_window() {
+    let window = own_window();
+    if !window.is_null() {
+        PASSIVE.store(true, Ordering::Relaxed);
+        set_no_activate(window, true);
+        unsafe {
+            if IsIconic(window) != 0 {
+                ShowWindowAsync(window, SW_SHOWNOACTIVATE);
+            }
+            SetWindowPos(
+                window,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
+            );
+        }
+    }
+}
 pub fn summon_own_window() {
     let window = own_window();
     if window.is_null() {
         return;
     }
+    let foreground = unsafe { GetForegroundWindow() };
+    OWNER.store(
+        if foreground == window {
+            0
+        } else {
+            foreground as isize
+        },
+        Ordering::Relaxed,
+    );
     unsafe {
         let anchor = crate::placement::current();
         let mut bounds = RECT::default();
@@ -139,17 +221,14 @@ pub fn summon_own_window() {
                     bounds.right - bounds.left,
                     bounds.bottom - bounds.top,
                 );
-                if IsIconic(window) != 0 {
-                    ShowWindowAsync(window, SW_RESTORE);
-                }
                 SetWindowPos(
                     window,
-                    ptr::null_mut(),
+                    HWND_TOPMOST,
                     x,
                     y,
                     width,
                     height,
-                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+                    SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
                 );
             }
         }

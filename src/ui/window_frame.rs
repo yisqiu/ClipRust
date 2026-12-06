@@ -11,10 +11,11 @@ use windows_sys::Win32::{
         Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP,
-            HTTOPLEFT, HTTOPRIGHT, IsZoomed, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
-            WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY,
-            WM_NCHITTEST, WM_NCLBUTTONDOWN,
+            GWL_EXSTYLE, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT,
+            HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, MA_NOACTIVATE, STYLESTRUCT, SWP_NOACTIVATE,
+            SWP_NOZORDER, SetWindowPos, WINDOWPOS, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONUP,
+            WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+            WM_STYLECHANGING, WM_WINDOWPOSCHANGING, WS_EX_NOACTIVATE,
         },
     },
 };
@@ -58,6 +59,17 @@ unsafe extern "system" fn resize_proc(
     _: usize,
 ) -> LRESULT {
     match msg {
+        WM_MOUSEACTIVATE if instance::is_passive() => return MA_NOACTIVATE as LRESULT,
+        WM_STYLECHANGING if instance::is_passive() && w as i32 == GWL_EXSTYLE && l != 0 => {
+            // winit reapplies its base styles on visibility changes.
+            unsafe {
+                (*(l as *mut STYLESTRUCT)).styleNew |= WS_EX_NOACTIVATE;
+            }
+            return 0;
+        }
+        WM_WINDOWPOSCHANGING if instance::is_passive() && l != 0 => unsafe {
+            (*(l as *mut WINDOWPOS)).flags |= SWP_NOACTIVATE;
+        },
         WM_NCHITTEST | WM_NCLBUTTONDOWN
             if !HAS_TITLE_BAR.load(Ordering::Relaxed) && unsafe { IsZoomed(hwnd) } == 0 =>
         {
@@ -273,6 +285,18 @@ mod tests {
                 SetWindowSubclass(hwnd, Some(resize_proc), SUBCLASS_ID, 0),
                 0
             );
+            assert_eq!(
+                SendMessageW(hwnd, WM_MOUSEACTIVATE, 0, 0),
+                MA_NOACTIVATE as LRESULT
+            );
+            let mut styles = STYLESTRUCT::default();
+            SendMessageW(
+                hwnd,
+                WM_STYLECHANGING,
+                GWL_EXSTYLE as WPARAM,
+                &mut styles as *mut _ as LPARAM,
+            );
+            assert_ne!(styles.styleNew & WS_EX_NOACTIVATE, 0);
             for (x, y, hit, h, v) in CASES {
                 SetWindowPos(
                     hwnd,

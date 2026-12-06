@@ -194,9 +194,15 @@ pub fn paste_to(target: Option<Target>) -> bool {
     {
         return false;
     }
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground != target && foreground != ours {
+        return false;
+    }
     unsafe {
         ShowWindow(ours, SW_HIDE);
-        SetForegroundWindow(target);
+        if foreground == ours {
+            SetForegroundWindow(target);
+        }
     }
     for _ in 0..8 {
         if unsafe { GetForegroundWindow() } == target {
@@ -205,26 +211,20 @@ pub fn paste_to(target: Option<Target>) -> bool {
         thread::sleep(Duration::from_millis(10));
     }
     if unsafe { GetForegroundWindow() } != target {
-        unsafe {
-            ShowWindow(ours, SW_SHOW);
-        }
+        instance::reveal_own_window();
         return false;
     }
     // Browser controls may receive their focus restoration after the top-level HWND activates.
     thread::sleep(Duration::from_millis(75));
     if unsafe { GetForegroundWindow() } != target {
         tracing::warn!(target_pid, "auto-paste canceled after a foreground change");
-        unsafe {
-            ShowWindow(ours, SW_SHOW);
-        }
+        instance::reveal_own_window();
         return false;
     }
     if send_ctrl_v() {
         return true;
     }
-    unsafe {
-        ShowWindow(ours, SW_SHOW);
-    }
+    instance::reveal_own_window();
     false
 }
 

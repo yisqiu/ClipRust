@@ -65,12 +65,16 @@ pub enum Action {
     PlainPaste = 1,
 }
 
+pub enum Invocation {
+    Show(Option<paste::Target>),
+    Hide,
+}
 type Change = (Action, Option<Shortcut>, SyncSender<io::Result<()>>);
 
 pub struct Hotkeys {
     tid: u32,
     commands: Sender<Change>,
-    activated: Receiver<Option<paste::Target>>,
+    activated: Receiver<Invocation>,
     thread: Option<JoinHandle<()>>,
 }
 impl Hotkeys {
@@ -106,8 +110,14 @@ impl Hotkeys {
                                 .is_some_and(|(_, id)| id == msg.wParam as i32) =>
                         {
                             crate::diagnostics::event("hotkey_show");
-                            let _ = activations.send(paste::previous_window());
-                            instance::summon_own_window();
+                            let target = paste::previous_window();
+                            let action = if instance::toggle_from_hotkey() {
+                                Invocation::Show(target)
+                            } else {
+                                crate::diagnostics::event("window_hidden_hotkey");
+                                Invocation::Hide
+                            };
+                            let _ = activations.send(action);
                             ctx.request_repaint();
                         }
                         WM_HOTKEY => {
@@ -145,7 +155,7 @@ impl Hotkeys {
         }
         response.recv().map_err(io::Error::other)?
     }
-    pub fn previous_target(&self) -> Option<Option<paste::Target>> {
+    pub fn invocation(&self) -> Option<Invocation> {
         self.activated.try_iter().last()
     }
 }
