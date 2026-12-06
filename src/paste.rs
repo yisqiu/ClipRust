@@ -178,7 +178,7 @@ pub fn paste_plain(trigger: u16) {
         send_ctrl_v();
     }
 }
-pub fn paste_to(target: Option<Target>) -> bool {
+pub fn paste_to(target: Option<Target>, keep_open: bool) -> bool {
     let Some(target) = target else { return false };
     let original_pid = target.pid;
     let target = target.window as HWND;
@@ -199,7 +199,9 @@ pub fn paste_to(target: Option<Target>) -> bool {
         return false;
     }
     unsafe {
-        ShowWindow(ours, SW_HIDE);
+        if !keep_open {
+            ShowWindow(ours, SW_HIDE);
+        }
         if foreground == ours {
             SetForegroundWindow(target);
         }
@@ -211,20 +213,26 @@ pub fn paste_to(target: Option<Target>) -> bool {
         thread::sleep(Duration::from_millis(10));
     }
     if unsafe { GetForegroundWindow() } != target {
-        instance::reveal_own_window();
+        if !keep_open {
+            instance::reveal_own_window();
+        }
         return false;
     }
     // Browser controls may receive their focus restoration after the top-level HWND activates.
     thread::sleep(Duration::from_millis(75));
     if unsafe { GetForegroundWindow() } != target {
         tracing::warn!(target_pid, "auto-paste canceled after a foreground change");
-        instance::reveal_own_window();
+        if !keep_open {
+            instance::reveal_own_window();
+        }
         return false;
     }
     if send_ctrl_v() {
         return true;
     }
-    instance::reveal_own_window();
+    if !keep_open {
+        instance::reveal_own_window();
+    }
     false
 }
 

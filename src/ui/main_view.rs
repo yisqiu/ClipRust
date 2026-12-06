@@ -115,6 +115,7 @@ impl MainView {
 
     pub fn attach_system(&mut self, ctx: &Context, cleanup: CleanupWorker) -> std::io::Result<()> {
         self.cleanup = Some(cleanup);
+        crate::instance::set_dismiss_outside(self.config.hide_on_blur);
         let hotkeys = Hotkeys::start(ctx.clone())?;
         let requested = Shortcut::parse(&self.config.hotkey);
         match hotkeys.configure(HotkeyAction::Show, requested) {
@@ -188,6 +189,7 @@ impl MainView {
         let focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
         if (self.was_focused && !focused || crate::instance::passive_owner_changed())
             && self.config.hide_on_blur
+            && !crate::instance::is_pinned()
             && self.settings.is_none()
         {
             crate::diagnostics::event("window_hidden_focus_lost");
@@ -292,6 +294,7 @@ impl MainView {
         running.config = next.clone();
         drop(running);
         self.config = next;
+        crate::instance::set_dismiss_outside(self.config.hide_on_blur);
         if old.show_title_bar != self.config.show_title_bar {
             super::window_frame::set_title_bar(self.config.show_title_bar);
             ctx.send_viewport_cmd(ViewportCommand::Decorations(self.config.show_title_bar));
@@ -448,7 +451,13 @@ impl MainView {
             self.db.touch(id)?;
             if insert && self.config.auto_paste {
                 self.target_locked = false;
-                if !paste::paste_to(self.target) {
+                let pinned = crate::instance::is_pinned();
+                let target = if pinned {
+                    paste::previous_window().or(self.target)
+                } else {
+                    self.target
+                };
+                if !paste::paste_to(target, pinned) {
                     self.status = Some(
                         self.tr("已复制，请按 Ctrl+V 粘贴", "Copied. Press Ctrl+V to paste.")
                             .into(),
@@ -469,7 +478,7 @@ impl MainView {
                 Command::Next => self.move_selection(true),
                 Command::Hide => {
                     crate::diagnostics::event("window_hidden_escape");
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                    self.close_history(ctx);
                 }
                 command => {
                     if let Some(id) = self.selected {
@@ -489,6 +498,13 @@ impl MainView {
         }
     }
 
+    fn close_history(&mut self, ctx: &Context) {
+        crate::instance::set_pinned(false);
+        crate::instance::hide_own_window();
+        self.settings = None;
+        self.target_locked = false;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    }
     fn render(&mut self, ctx: &Context) {
         let p = Palette::new(self.config.theme);
         TopBottomPanel::bottom("history-footer")
@@ -517,6 +533,42 @@ impl MainView {
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new("\u{e711}").font(FontId::new(14.0, icons())),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text(
+                                self.tr("关闭窗口（继续监听）", "Close window (keep monitoring)"),
+                            )
+                            .clicked()
+                        {
+                            crate::diagnostics::event("window_hidden_close_button");
+                            self.close_history(ctx);
+                        }
+                        let pinned = crate::instance::is_pinned();
+                        let mut pin = RichText::new("\u{e718}").font(FontId::new(14.0, icons()));
+                        if pinned {
+                            pin = pin.color(ACCENT);
+                        }
+                        if ui
+                            .add(Button::new(pin).frame(false))
+                            .on_hover_text(if pinned {
+                                self.tr("取消固定窗口", "Unpin window")
+                            } else {
+                                self.tr("固定窗口，不随失焦收起", "Pin window; keep it open")
+                            })
+                            .clicked()
+                        {
+                            crate::instance::set_pinned(!pinned);
+                            crate::diagnostics::event(if pinned {
+                                "window_unpinned"
+                            } else {
+                                "window_pinned"
+                            });
+                        }
                         let gear =
                             Button::new(RichText::new("\u{e713}").font(FontId::new(14.0, icons())))
                                 .frame(false);
@@ -672,7 +724,8 @@ impl eframe::App for MainView {
                 }
                 self.show_passive(ctx);
             }
-            Some(Invocation::Hide) => ctx.send_viewport_cmd(ViewportCommand::Visible(false)),
+            Some(Invocation::Hide) if !crate::instance::is_pinned() => self.close_history(ctx),
+            Some(Invocation::Hide) => {}
             None => {}
         }
         self.handle_blur(ctx);

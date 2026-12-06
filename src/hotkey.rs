@@ -7,21 +7,45 @@ use std::{
     thread::{self, JoinHandle},
 };
 use windows_sys::Win32::{
-    System::Threading::GetCurrentThreadId,
+    Foundation::{LPARAM, LRESULT, WPARAM},
+    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
         Input::KeyboardAndMouse::{
             MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
             UnregisterHotKey,
         },
         WindowsAndMessaging::{
-            GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, WM_APP, WM_HOTKEY,
-            WM_QUIT,
+            CallNextHookEx, GA_ROOT, GetAncestor, GetMessageW, HC_ACTION, IsWindowVisible, MSG,
+            MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
+            UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_HOTKEY, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+            WM_QUIT, WM_RBUTTONDOWN, WindowFromPoint,
         },
     },
 };
 
 const CHANGE: u32 = WM_APP + 17;
+const OUTSIDE_CLICK: u32 = WM_APP + 18;
 
+/// Observe button-down only to dismiss this popup. Never consume or store input.
+unsafe extern "system" fn outside_click(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32
+        && l != 0
+        && matches!(w as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
+        && instance::dismiss_on_outside_click()
+    {
+        let hwnd = instance::own_window();
+        if !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) } != 0 {
+            let point = unsafe { (*(l as *const MSLLHOOKSTRUCT)).pt };
+            let hit = unsafe { WindowFromPoint(point) };
+            if hit != hwnd && unsafe { GetAncestor(hit, GA_ROOT) } != hwnd {
+                unsafe {
+                    PostThreadMessageW(GetCurrentThreadId(), OUTSIDE_CLICK, 0, 0);
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(null_mut(), code, w, l) }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Shortcut {
     modifiers: u32,
@@ -92,9 +116,19 @@ impl Hotkeys {
                 if ready.send(unsafe { GetCurrentThreadId() }).is_err() {
                     return;
                 }
+                let mouse_hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(outside_click), GetModuleHandleW(null_mut()), 0) };
+                if mouse_hook.is_null() {
+                    tracing::warn!(error = %io::Error::last_os_error(), "outside click observer unavailable");
+                }
                 let mut current: [Option<(Shortcut, i32)>; 2] = [None; 2];
                 while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
                     match msg.message {
+                        OUTSIDE_CLICK if instance::dismiss_on_outside_click() => {
+                            instance::hide_own_window();
+                            crate::diagnostics::event("window_hidden_outside_click");
+                            let _ = activations.send(Invocation::Hide);
+                            ctx.request_repaint();
+                        }
                         CHANGE => {
                             if let Ok((action, want, reply)) = command_rx.try_recv() {
                                 let result = replace(
@@ -111,13 +145,15 @@ impl Hotkeys {
                         {
                             crate::diagnostics::event("hotkey_show");
                             let target = paste::previous_window();
-                            let action = if instance::toggle_from_hotkey() {
-                                Invocation::Show(target)
-                            } else {
-                                crate::diagnostics::event("window_hidden_hotkey");
-                                Invocation::Hide
+                            let invocation = match instance::toggle_from_hotkey() {
+                                instance::Toggle::Show => Invocation::Show(target),
+                                instance::Toggle::Hide => {
+                                    crate::diagnostics::event("window_hidden_hotkey");
+                                    Invocation::Hide
+                                }
+                                instance::Toggle::KeepPinned => continue,
                             };
-                            let _ = activations.send(action);
+                            let _ = activations.send(invocation);
                             ctx.request_repaint();
                         }
                         WM_HOTKEY => {
@@ -130,6 +166,9 @@ impl Hotkeys {
                         }
                         _ => {}
                     }
+                }
+                if !mouse_hook.is_null() {
+                    unsafe { UnhookWindowsHookEx(mouse_hook); }
                 }
                 for (_, id) in current.into_iter().flatten() {
                     unsafe {

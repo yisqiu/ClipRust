@@ -102,12 +102,54 @@ pub fn own_window() -> HWND {
 }
 
 static PASSIVE: AtomicBool = AtomicBool::new(true);
+static PINNED: AtomicBool = AtomicBool::new(false);
+static DISMISS_OUTSIDE: AtomicBool = AtomicBool::new(true);
 static OWNER: AtomicIsize = AtomicIsize::new(0);
 
 pub fn is_passive() -> bool {
     PASSIVE.load(Ordering::Relaxed)
 }
 
+pub fn is_pinned() -> bool {
+    PINNED.load(Ordering::Relaxed)
+}
+
+pub fn set_pinned(pinned: bool) {
+    PINNED.store(pinned, Ordering::Relaxed);
+    if pinned || !is_passive() {
+        let window = own_window();
+        if !window.is_null() {
+            unsafe {
+                SetWindowPos(
+                    window,
+                    if pinned { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+}
+
+pub fn set_dismiss_outside(enabled: bool) {
+    DISMISS_OUTSIDE.store(enabled, Ordering::Relaxed);
+}
+
+pub fn dismiss_on_outside_click() -> bool {
+    is_passive() && !is_pinned() && DISMISS_OUTSIDE.load(Ordering::Relaxed)
+}
+
+pub fn hide_own_window() {
+    let window = own_window();
+    if !window.is_null() {
+        unsafe {
+            ShowWindowAsync(window, SW_HIDE);
+        }
+    }
+}
 pub(crate) fn set_no_activate(window: HWND, passive: bool) {
     unsafe {
         let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
@@ -130,7 +172,11 @@ pub fn activate_for_input() {
     unsafe {
         SetWindowPos(
             window,
-            HWND_NOTOPMOST,
+            if is_pinned() {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            },
             0,
             0,
             0,
@@ -147,25 +193,37 @@ pub fn passive_owner_changed() -> bool {
     is_passive()
         && owner != 0
         && !window.is_null()
-        && unsafe { IsWindowVisible(window) != 0 && GetForegroundWindow() as isize != owner }
+        && unsafe {
+            let foreground = GetForegroundWindow() as isize;
+            IsWindowVisible(window) != 0 && foreground != 0 && foreground != owner
+        }
 }
 
-pub fn toggle_from_hotkey() -> bool {
-    let window = own_window();
-    let foreground = unsafe { GetForegroundWindow() } as isize;
-    if !window.is_null()
-        && is_passive()
-        && foreground != 0
-        && OWNER.load(Ordering::Relaxed) == foreground
-        && unsafe { IsWindowVisible(window) } != 0
-    {
-        unsafe {
-            ShowWindowAsync(window, SW_HIDE);
-        }
-        return false;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Toggle {
+    Show,
+    Hide,
+    KeepPinned,
+}
+
+fn toggle_action(visible: bool, pinned: bool) -> Toggle {
+    match (visible, pinned) {
+        (false, _) => Toggle::Show,
+        (true, false) => Toggle::Hide,
+        (true, true) => Toggle::KeepPinned,
     }
-    summon_own_window();
-    true
+}
+
+pub fn toggle_from_hotkey() -> Toggle {
+    let window = own_window();
+    let visible = !window.is_null() && unsafe { IsWindowVisible(window) } != 0;
+    let action = toggle_action(visible, is_pinned());
+    match action {
+        Toggle::Show => summon_own_window(),
+        Toggle::Hide => hide_own_window(),
+        Toggle::KeepPinned => {}
+    }
+    action
 }
 
 pub fn reveal_own_window() {
@@ -234,4 +292,16 @@ pub fn summon_own_window() {
         }
     }
     reveal_own_window();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_uses_visibility_not_focus_and_respects_pin() {
+        assert_eq!(toggle_action(false, false), Toggle::Show);
+        assert_eq!(toggle_action(true, false), Toggle::Hide);
+        assert_eq!(toggle_action(true, true), Toggle::KeepPinned);
+    }
 }
