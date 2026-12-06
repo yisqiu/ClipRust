@@ -557,7 +557,7 @@ impl MainView {
             .frame(Frame::new().fill(p.surface).inner_margin(egui::Margin {
                 left: 6,
                 right: 6,
-                top: 0,
+                top: 3,
                 bottom: 4,
             }))
             .show(ctx, |ui| {
