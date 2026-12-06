@@ -55,6 +55,7 @@ pub struct MainView {
     current_window: Window,
 
     cleanup: Option<CleanupWorker>,
+    cleanup_on_first_frame: bool,
     hotkeys: Option<Hotkeys>,
     shortcut: Option<Shortcut>,
     plain_shortcut: Option<Shortcut>,
@@ -115,6 +116,7 @@ impl MainView {
             config,
             current_window,
             cleanup: None,
+            cleanup_on_first_frame: true,
             hotkeys: None,
             shortcut: None,
             plain_shortcut: None,
@@ -155,7 +157,7 @@ impl MainView {
 
     pub fn attach_system(&mut self, ctx: &Context) -> crate::config::Result<()> {
         self.search_ctx = ctx.clone();
-        self.restart_services(ctx)?;
+        self.restart_monitor(ctx)?;
         crate::instance::set_dismiss_outside(self.config.hide_on_blur);
         let hotkeys = Hotkeys::start(ctx.clone())?;
         let requested = Shortcut::parse(&self.config.hotkey);
@@ -376,6 +378,11 @@ impl MainView {
     }
 
     fn restart_services(&mut self, ctx: &Context) -> crate::config::Result<()> {
+        self.start_cleanup(ctx)?;
+        self.restart_monitor(ctx)
+    }
+
+    fn start_cleanup(&mut self, ctx: &Context) -> std::io::Result<()> {
         self.cleanup = Some(CleanupWorker::start(
             self.config.storage_dir.clone(),
             self.config.retention_days,
@@ -383,6 +390,10 @@ impl MainView {
             self.feed.clone(),
             ctx.clone(),
         )?);
+        Ok(())
+    }
+
+    fn restart_monitor(&mut self, ctx: &Context) -> crate::config::Result<()> {
         let monitor = Monitor::start(&self.config, ctx.clone(), self.feed.clone())?;
         self.running.lock().expect("config mutex poisoned").monitor = monitor;
         Ok(())
@@ -1127,6 +1138,11 @@ impl eframe::App for MainView {
             self.commands(ctx);
         }
         self.render(ctx);
+        if std::mem::take(&mut self.cleanup_on_first_frame)
+            && let Err(error) = self.start_cleanup(ctx)
+        {
+            tracing::error!(%error, "could not start background cleanup");
+        }
         let relative = if self.rows().is_empty() {
             None
         } else {

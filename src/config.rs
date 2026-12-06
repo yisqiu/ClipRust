@@ -4,7 +4,6 @@ use std::{
     env, fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    time::Duration,
 };
 use tracing_subscriber::{Layer, filter::Targets, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -281,8 +280,9 @@ fn migrate_database(old_dir: &Path, new_dir: &Path) -> Result<()> {
     let temporary = tempfile::NamedTempFile::new_in(new_dir)?.into_temp_path();
     {
         let src = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        src.busy_timeout(Duration::from_secs(2))?;
+        crate::db::configure_connection(&src)?;
         let mut dst = Connection::open(&temporary)?;
+        crate::db::configure_connection(&dst)?;
         let backup = Backup::new(&src, &mut dst)?;
         if backup.step(-1)? != rusqlite::backup::StepResult::Done {
             return Err(

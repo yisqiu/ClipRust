@@ -84,15 +84,27 @@ fn initialize_data(
     store: &mut config::Store,
 ) -> config::Result<(config::Config, bool, db::Database)> {
     let (config, recovered) = store.load()?;
-    let mut database = db::Database::open(&config.storage_dir)?;
-    let removed = database.cleanup(config.retention_days, config.max_items)?;
-    tracing::info!(removed, "startup cleanup finished");
+    let database = db::Database::open(&config.storage_dir)?;
     Ok((config, recovered, database))
 }
 
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+
+    #[test]
+    fn initializing_database_does_not_run_retention_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("db");
+        let db = db::Database::open(&data).unwrap();
+        let id = db.capture("expired startup fixture", "").unwrap();
+        let raw = rusqlite::Connection::open(data.join(config::DATABASE)).unwrap();
+        raw.execute("UPDATE clips SET last_used_at=0 WHERE id=?1", [id])
+            .unwrap();
+        let mut store = config::Store::new(temp.path().join("conf"), data);
+        let (_, _, initialized) = initialize_data(&mut store).unwrap();
+        assert!(initialized.content(id).unwrap().is_some());
+    }
 
     #[test]
     fn clean_start_creates_configuration_and_empty_sqlite() {

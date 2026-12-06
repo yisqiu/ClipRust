@@ -31,7 +31,6 @@ PRAGMA user_version = 1;";
 
 pub struct Database {
     conn: Connection,
-    last_write: Cell<i64>,
     selects: Cell<usize>,
 }
 
@@ -174,11 +173,28 @@ fn contains_ascii_folded(text: &[u8], needle: &[u8]) -> bool {
     }
 }
 
+pub(crate) fn configure_connection(conn: &Connection) -> rusqlite::Result<()> {
+    conn.busy_timeout(Duration::from_secs(2))?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "cache_size", -512)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    Ok(())
+}
+
+// Two top-of-index seeks, one per pin group. SQLite picks the stamp inside
+// the write statement, so past/future wall-clock changes and separate writer
+// connections cannot move a fresh clip behind an older one.
+const NEXT_STAMP: &str = "max(:clock,
+    coalesce((SELECT min(last_used_at,9223372036854775806)+1 FROM clips
+              WHERE pinned=0 ORDER BY last_used_at DESC,id DESC LIMIT 1),0),
+    coalesce((SELECT min(last_used_at,9223372036854775806)+1 FROM clips
+              WHERE pinned=1 ORDER BY last_used_at DESC,id DESC LIMIT 1),0))";
+
 impl Database {
     pub fn open(dir: &Path) -> Result<Self> {
         fs::create_dir_all(dir)?;
         let mut conn = Connection::open(dir.join(DATABASE))?;
-        conn.busy_timeout(Duration::from_secs(2))?;
+        configure_connection(&conn)?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version > VERSION {
             return Err(io::Error::other(format!(
@@ -195,14 +211,8 @@ impl Database {
             tx.execute_batch(SCHEMA)?;
             tx.commit()?;
         }
-        let last_write = conn.query_row(
-            "SELECT coalesce(max(last_used_at), 0) FROM clips",
-            [],
-            |row| row.get(0),
-        )?;
         Ok(Self {
             conn,
-            last_write: Cell::new(last_write),
             selects: Cell::new(0),
         })
     }
@@ -212,7 +222,7 @@ impl Database {
             dir.join(DATABASE),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
-        conn.busy_timeout(Duration::from_secs(2))?;
+        configure_connection(&conn)?;
         // File-backed pages keep a sparse substring scan from copying every
         // SQLite page into the reader cache; cap the mapped address range.
         conn.pragma_update(None, "mmap_size", 128 * 1024 * 1024)?;
@@ -228,15 +238,8 @@ impl Database {
         )?;
         Ok(Self {
             conn,
-            last_write: Cell::new(0),
             selects: Cell::new(0),
         })
-    }
-
-    fn next_timestamp(&self) -> i64 {
-        let stamp = now_ms().max(self.last_write.get().saturating_add(1));
-        self.last_write.set(stamp);
-        stamp
     }
 
     pub fn capture(&self, content: &str, source_app: &str) -> Result<i64> {
@@ -257,13 +260,20 @@ impl Database {
         content: &str,
         source_app: &str,
     ) -> Result<(i64, i64, bool, bool, bool)> {
-        let hash = Sha256::digest(content.as_bytes());
-        Ok(self.conn.query_row(
-            "INSERT INTO clips(content,hash,source_app,char_count,created_at,last_used_at)
-             VALUES (?1,?2,?3,?4,?5,?5)
+        use std::sync::LazyLock;
+        static SQL: LazyLock<String> = LazyLock::new(|| {
+            format!(
+            "WITH next(stamp) AS (SELECT {NEXT_STAMP})
+             INSERT INTO clips(content,hash,source_app,char_count,created_at,last_used_at)
+             SELECT :text,:hash,:source,:len,stamp,stamp FROM next WHERE 1
              ON CONFLICT(hash) DO UPDATE SET last_used_at=excluded.last_used_at,copy_count=clips.copy_count+1
-             RETURNING id,last_used_at,favorite,pinned,copy_count=1",
-            params![content, &hash[..], source_app, content.chars().count() as i64, self.next_timestamp()],
+             RETURNING id,last_used_at,favorite,pinned,copy_count=1"
+        )
+        });
+        let hash = Sha256::digest(content.as_bytes());
+        Ok(self.conn.prepare_cached(&SQL)?.query_row(
+            rusqlite::named_params! {":text": content, ":hash": &hash[..],
+            ":source": source_app, ":len": content.chars().count() as i64, ":clock": now_ms()},
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?)
     }
@@ -408,11 +418,15 @@ impl Database {
     }
 
     pub fn set_pinned(&self, id: i64, pinned: bool) -> Result<()> {
-        let stamp = pinned.then(|| self.next_timestamp());
-        self.conn.execute(
-            "UPDATE clips SET pinned=?2,pinned_at=?3 WHERE id=?1",
-            params![id, pinned, stamp],
-        )?;
+        use std::sync::LazyLock;
+        static SQL: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "UPDATE clips SET pinned=:pin,pinned_at=CASE WHEN :pin THEN {NEXT_STAMP} END WHERE id=:id"
+            )
+        });
+        self.conn
+            .prepare_cached(&SQL)?
+            .execute(rusqlite::named_params! {":pin": pinned, ":id": id, ":clock": now_ms()})?;
         Ok(())
     }
 
@@ -421,12 +435,21 @@ impl Database {
     }
 
     pub fn touch(&self, id: i64) -> Result<i64> {
-        let stamp = self.next_timestamp();
-        self.conn.execute(
-            "UPDATE clips SET last_used_at=?2 WHERE id=?1",
-            params![id, stamp],
-        )?;
-        Ok(stamp)
+        use std::sync::LazyLock;
+        static SQL: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "UPDATE clips SET last_used_at={NEXT_STAMP} WHERE id=:id RETURNING last_used_at"
+            )
+        });
+        Ok(self
+            .conn
+            .prepare_cached(&SQL)?
+            .query_row(
+                rusqlite::named_params! {":id": id, ":clock": now_ms()},
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(now_ms))
     }
 
     pub fn content(&self, id: i64) -> Result<Option<String>> {
@@ -451,10 +474,12 @@ impl Database {
             .optional()?)
     }
 
+    #[cfg(test)]
     pub fn cleanup(&mut self, retention_days: i64, max_items: i64) -> Result<usize> {
         self.cleanup_at(now_ms(), retention_days, max_items)
     }
 
+    #[cfg(test)]
     fn cleanup_at(&mut self, now: i64, retention_days: i64, max_items: i64) -> Result<usize> {
         Ok(self.cleanup_ids_at(now, retention_days, max_items)?.len())
     }
@@ -541,23 +566,33 @@ impl CleanupWorker {
         let thread = std::thread::Builder::new()
             .name("cliprust-cleanup".into())
             .spawn(move || {
-                while signal.recv_timeout(interval) == Err(RecvTimeoutError::Timeout) {
-                    let _order = notify.as_ref().map(|(feed, _)| feed.write_order());
-                    match Database::open(&dir)
-                        .and_then(|mut db| db.cleanup_ids_at(now_ms(), retention_days, max_items))
-                    {
+                let mut first = true;
+                loop {
+                    let order = notify.as_ref().map(|(feed, _)| feed.write_order());
+                    let result = Database::open(&dir)
+                        .and_then(|mut db| db.cleanup_ids_at(now_ms(), retention_days, max_items));
+                    match result {
                         Ok(ids) => {
                             tracing::info!(
                                 removed = ids.len(),
-                                "scheduled database cleanup finished"
+                                first,
+                                "background database cleanup finished"
                             );
-                            if let Some((feed, ctx)) = &notify
-                                && feed.removed(ids)
-                            {
+                            let repaint = notify
+                                .as_ref()
+                                .and_then(|(feed, ctx)| feed.removed(ids).then_some(ctx));
+                            drop(order);
+                            if let Some(ctx) = repaint {
                                 crate::instance::wake_ui(ctx);
                             }
                         }
-                        Err(error) => tracing::error!(%error, "scheduled database cleanup failed"),
+                        Err(error) => {
+                            tracing::error!(%error, first, "background database cleanup failed")
+                        }
+                    }
+                    first = false;
+                    if signal.recv_timeout(interval) != Err(RecvTimeoutError::Timeout) {
+                        break;
                     }
                 }
             })?;
@@ -798,24 +833,102 @@ mod tests {
     }
 
     #[test]
-    fn scheduled_cleanup_runs_without_window_repaint() {
-        let (dir, db) = fixture();
-        let id = db.capture("expired clip", "").unwrap();
-        db.conn
-            .execute("UPDATE clips SET last_used_at=0 WHERE id=?1", [id])
+    fn read_and_write_connections_share_performance_settings() {
+        let (dir, writer) = fixture();
+        for db in [writer, Database::open_read_only(dir.path()).unwrap()] {
+            let get = |name| {
+                db.conn
+                    .pragma_query_value(None, name, |row| row.get::<_, i64>(0))
+                    .unwrap()
+            };
+            assert_eq!(
+                (get("synchronous"), get("cache_size"), get("temp_store")),
+                (1, -512, 2)
+            );
+        }
+        println!(
+            "P6 PRAGMA synchronous=NORMAL cache_size=-512 temp_store=MEMORY (reader and writer)"
+        );
+    }
+
+    #[test]
+    fn stamp_seeks_both_index_ranges_and_orders_across_connections() {
+        let (dir, first) = fixture();
+        let second = Database::open(dir.path()).unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN SELECT {NEXT_STAMP}");
+        let mut plan = first.conn.prepare(&sql).unwrap();
+        let details: Vec<_> = plan
+            .query_map([now_ms()], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
             .unwrap();
+        assert_eq!(
+            details
+                .iter()
+                .filter(|s| s.contains("SEARCH clips USING COVERING INDEX clips_order"))
+                .count(),
+            2
+        );
+        assert!(!details.iter().any(|s| s.contains("SCAN clips")));
+        println!("P6 timestamp query: {}", details.join(" | "));
+        let seed = first.capture("future pinned clip", "").unwrap();
+        first.set_pinned(seed, true).unwrap();
+        let future = now_ms() + 100_000;
+        first
+            .conn
+            .execute(
+                "UPDATE clips SET last_used_at=?1 WHERE id=?2",
+                params![future, seed],
+            )
+            .unwrap();
+        let one = first.capture_row("first", "").unwrap().row;
+        let two = std::thread::spawn(move || second.capture_row("second", "").unwrap().row)
+            .join()
+            .unwrap();
+        assert_eq!(one.last_used_at, future + 1);
+        assert_eq!(two.last_used_at, future + 2);
+        assert_eq!(first.touch(one.id).unwrap(), future + 3);
+    }
+
+    #[test]
+    fn cleanup_runs_immediately_and_then_after_the_interval() {
+        fn expire(db: &Database, text: &str) -> i64 {
+            let id = db.capture(text, "").unwrap();
+            db.conn
+                .execute("UPDATE clips SET last_used_at=0 WHERE id=?1", [id])
+                .unwrap();
+            id
+        }
+        fn wait_removed(db: &Database, id: i64) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while db.content(id).unwrap().is_some() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(db.content(id).unwrap().is_none());
+        }
+        let (dir, db) = fixture();
+        let startup = expire(&db, "expired before startup");
+        {
+            let _worker = CleanupWorker::start_with_interval(
+                dir.path().to_path_buf(),
+                1,
+                100,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+            wait_removed(&db, startup);
+        }
         let _worker = CleanupWorker::start_with_interval(
             dir.path().to_path_buf(),
             1,
             100,
-            Duration::from_millis(20),
+            Duration::from_millis(50),
         )
         .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while db.content(id).unwrap().is_some() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(db.content(id).unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(60));
+        let recurring = expire(&db, "expired after startup");
+        wait_removed(&db, recurring);
+        println!("P6 CleanupWorker: immediate and recurring cleanup without a UI frame");
     }
 
     #[test]

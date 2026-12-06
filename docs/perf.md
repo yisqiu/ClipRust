@@ -165,3 +165,25 @@
 - 40 项常规测试、Clippy 与 Release 构建通过。正式 ClipRust 已恢复。
 - 本地证据：`dist/perf-p5/test-output.png`；`dist/perf-p5/100000` 下的 P4a/P5a 窗口、Process Explorer 截图及四份原始 `*-visible.json`。
 - 复测：`docs/perf-baseline.ps1 -Mode Visible -Count 100000`，加 `-FixtureRoot` 和 `-Executable` 指向对应合成库与候选。
+
+## P6：后台清理与启动时间
+
+首次可见 UI 构建后启动 CleanupWorker，首轮立即执行，之后每小时执行；不会等待清理才画首帧。清理返回 ID，沿用增量通知同步列表。读写、只读搜索与迁移备份连接统一配置 `synchronous=NORMAL`、`cache_size=-512`、`temp_store=MEMORY`，保留 WAL。Release 设为 `codegen-units=1`。
+
+打开数据库不再执行全索引聚合 `max(last_used_at)`。插入及重新使用在写语句中按普通/置顶两段分别从 `clips_order` 定位索引首条，在同一写事务内分配时间戳。实际 SQL 计划包含两次 `SEARCH ... COVERING INDEX clips_order (pinned=?)`。10 万条独立库中，热缓存单独 SQL（Python SQLite、31 次取中位数）旧聚合 4.1809 ms，两个定点查找 0.0015 ms；这组数字只说明查询算法，不替代应用首帧实测。
+
+### 首帧试验（10 万条）
+
+P5、P6 各四次交错启动，首帧为桌面合成出现首个选中记录，口径沿用 P1。P6 EXE SHA-256：`34cd68134bc1d0d6d9295901292d8f43c4279f9ed71faa44ee1aee98e535a384`。隔离库是 P5 的字节一致副本（SHA-256 `0c2bab6e9012aaf2d71405252a622333f3e144c689b87df302736f18e3df239c`）。
+
+| 版本 | 首帧原值（ms） | 中位数（ms） |
+|---|---|---:|
+| P1 v0.1.10（原基线） | 989.29 | 989.29 |
+| P5 | 1491.45、798.25、816.80、791.39 | 807.53 |
+| P6 | 1088.68、731.29、722.66、726.26 | 728.78 |
+
+P6 中位数较 P5 快 78.75 ms（9.8%），较 P1 快约 260.51 ms（26.3%）。两版首个样本都比后续慢，P6 的最慢样本仍高于 P1 单次基线；此处按全部交错样本的中位数比较。四个 P6 进程均有 `background database cleanup finished first=true` 日志。
+
+- 通过：启动数据库初始化不执行保留清理；后台测试覆盖首轮及之后的循环、跨写入连接的排序、连接参数及索引计划。
+- 通过：43 项常规测试、8 项隔离原生测试（含 20 次复制仍无额外独立 SELECT）、Clippy 和 Release 构建。正式实例已恢复。
+- 本地截图：`dist/perf-p6/test-output.png`、`dist/perf-p6/100000/P6a-window.png`、`P6a-process-explorer.png`。同目录保留 P5/P6 八次原始 `*-visible.json`。复测沿用 `docs/perf-baseline.ps1 -Mode Visible -Count 100000`。
