@@ -12,7 +12,8 @@ wgpu = { version = "27", default-features = false, features = ["dx12", "wgsl"] }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 tempfile = "3"
-rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+memchr = "2"
+rusqlite = { version = "0.37", features = ["bundled", "backup", "functions"] }
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = "0.3"

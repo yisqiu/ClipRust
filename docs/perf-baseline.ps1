@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateSet('Seed','Check','Measure','Search')][string]$Mode = 'Seed',
+    [ValidateSet('Seed','Check','Measure','Search','SearchOnly')][string]$Mode = 'Seed',
     [ValidateSet(5000,100000)][int]$Count = 5000,
     [string]$FixtureRoot = (Join-Path (Split-Path $PSScriptRoot) 'dist\perf-fixtures'),
     [string]$Executable = (Join-Path (Split-Path $PSScriptRoot) 'dist\ClipRust-v0.1.10.exe'),
@@ -115,6 +115,50 @@ public static class ClipPerf {
             } finally {ReleaseDC(IntPtr.Zero,dc);}
         } finally {if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);}
     }
+    [DllImport("gdi32")] static extern IntPtr CreateCompatibleDC(IntPtr h);
+    [DllImport("gdi32")] static extern IntPtr CreateCompatibleBitmap(IntPtr h,int width,int height);
+    [DllImport("gdi32")] static extern IntPtr SelectObject(IntPtr h,IntPtr obj);
+    [DllImport("gdi32")] static extern bool DeleteObject(IntPtr obj);
+    [DllImport("gdi32")] static extern bool DeleteDC(IntPtr h);
+    [DllImport("gdi32")] static extern bool BitBlt(IntPtr dst,int x,int y,int w,int h,IntPtr src,int sx,int sy,uint op);
+    [DllImport("gdi32")] static extern int GetDIBits(IntPtr h,IntPtr bitmap,uint start,uint lines,[Out] byte[] pixels,[In,Out] int[] header,uint usage);
+
+    public static bool HasFrameFast(IntPtr h,bool selected) {
+        if(!IsWindowVisible(h))return false;
+        var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            Rect r;if(!GetWindowRect(h,out r))return false;
+            var scale=GetDpiForWindow(h)/96.0;
+            if(WindowFromPoint(new Point{X=r.Left+(int)(24*scale),Y=r.Top+(int)(50*scale)})!=h)return false;
+            var dc=GetDC(IntPtr.Zero);
+            if(dc==IntPtr.Zero)return false;
+            IntPtr memory=IntPtr.Zero, bitmap=IntPtr.Zero, saved=IntPtr.Zero;
+            try {
+                int left=(int)(7*scale), top=(int)(36*scale);
+                int width=(int)(10*scale)-left+1, height=(int)(57*scale)-top+1;
+                memory=CreateCompatibleDC(dc); bitmap=CreateCompatibleBitmap(dc,width,height);
+                if(memory==IntPtr.Zero || bitmap==IntPtr.Zero)return false;
+                saved=SelectObject(memory,bitmap);
+                if(saved==IntPtr.Zero || saved==new IntPtr(-1)){saved=IntPtr.Zero;return false;}
+                if(!BitBlt(memory,0,0,width,height,dc,r.Left+left,r.Top+top,0x00CC0020))return false;
+                SelectObject(memory,saved);saved=IntPtr.Zero;
+                var pixels=new byte[width*height*4];
+                var header=new int[11];header[0]=40;header[1]=width;header[2]=-height;header[3]=1|(32<<16);
+                if(GetDIBits(dc,bitmap,0,(uint)height,pixels,header,0)!=height)return false;
+                int count=0;
+                for(int i=36;i<=57;i+=3) for(int j=7;j<=10;j++) {
+                    int off=(((int)(i*scale)-top)*width+(int)(j*scale)-left)*4;
+                    if(pixels[off]==0x3f && pixels[off+1]==0x91 && pixels[off+2]==0xd9)count++;
+                }
+                return selected ? count>=2 : count==0;
+            } finally {
+                if(saved!=IntPtr.Zero)SelectObject(memory,saved);
+                if(bitmap!=IntPtr.Zero)DeleteObject(bitmap);
+                if(memory!=IntPtr.Zero)DeleteDC(memory);
+                ReleaseDC(IntPtr.Zero,dc);
+            }
+        } finally {if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);}
+    }
     public static bool SearchClick(IntPtr h) {
         var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
         try {
@@ -148,11 +192,11 @@ if (Get-Process -Name 'ClipRust*' -ErrorAction SilentlyContinue) {
     throw 'ClipRust already running. Measure mode will not stop an existing instance.'
 }
 
-function Wait-Condition([scriptblock]$Condition,[int]$TimeoutMs,[string]$Name) {
+function Wait-Condition([scriptblock]$Condition,[int]$TimeoutMs,[string]$Name,[int]$PollMilliseconds=8) {
     $wait = [Diagnostics.Stopwatch]::StartNew()
     do {
         if (& $Condition) { return }
-        Start-Sleep -Milliseconds 8
+        Start-Sleep -Milliseconds $PollMilliseconds
     } while ($wait.ElapsedMilliseconds -lt $TimeoutMs)
     throw "$Name timeout >= $TimeoutMs ms"
 }
@@ -168,13 +212,14 @@ $si = [Diagnostics.ProcessStartInfo]::new((Resolve-Path $Executable).Path)
 $si.UseShellExecute = $false
 $si.Environment['APPDATA'] = $roaming
 $si.Environment['LOCALAPPDATA'] = $local
+if ($Mode -eq 'SearchOnly') { $si.Environment['CLIPRUST_PERF_TRACE'] = '1' }
 $result = [ordered]@{
     RecordedAt = (Get-Date).ToString('o')
     Records = $Count
     SHA256 = (Get-FileHash -LiteralPath $si.FileName).Hash
     HiddenTargetSeconds = $HiddenSeconds
 }
-$out = Join-Path $case 'measurement.json'
+$out = Join-Path $case $(if ($Mode -eq 'SearchOnly') { 'search-only.json' } else { 'measurement.json' })
 $fixture = $null
 if ($Mode -eq 'Search') {
     if (!(Test-Path -LiteralPath $out)) { throw 'Measure must record all non-search data first.' }
@@ -220,9 +265,42 @@ try {
     Wait-Condition { [ClipPerf]::GetForegroundWindow() -eq $hwnd } 2500 'Search control focus'
     if (![ClipPerf]::HasFrame($hwnd,$true)) { throw 'Selection stripe vanished before typing.' }
     $timer.Restart()
+    $result['SearchSentAt'] = [DateTimeOffset]::UtcNow.ToString('o')
     [ClipPerf]::Type($query)
-    Wait-Condition { [ClipPerf]::HasFrame($hwnd,$false) } 5000 'Visible empty search result'
+    $result['SearchInputSendMilliseconds'] = [Math]::Round($timer.Elapsed.TotalMilliseconds,2)
+    if ($Mode -eq 'SearchOnly') {
+        $result['SearchPixelProbe'] = 'BitBlt'
+        Wait-Condition { [ClipPerf]::HasFrameFast($hwnd,$false) } 5000 'Visible empty search result' 1
+    } else {
+        Wait-Condition { [ClipPerf]::HasFrame($hwnd,$false) } 5000 'Visible empty search result'
+    }
+    $result['SearchObservedAt'] = [DateTimeOffset]::UtcNow.ToString('o')
     $result['SearchMilliseconds'] = [Math]::Round($timer.Elapsed.TotalMilliseconds,2)
+    if ($Mode -eq 'SearchOnly') {
+        $from = [DateTimeOffset]::Parse($result.SearchSentAt)
+        $observed = [DateTimeOffset]::Parse($result.SearchObservedAt)
+        $dispatch = $null
+        $apply = $null
+        $trace = Join-Path $roaming 'ClipRust'
+        # The asynchronous logger can flush after the desktop probe has returned.
+        $logWait = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            foreach ($event in (Get-ChildItem -LiteralPath $trace -Filter 'cliprust.log.*' -File |
+                Sort-Object Name | ForEach-Object { Get-Content -LiteralPath $_.FullName -Tail 50 })) {
+                if ($event -notmatch '^(\S+)\s+INFO\s+.*?: (search debounce dispatched|background search applied)\b') { continue }
+                $time = [DateTimeOffset]::Parse($Matches[1])
+                if ($time -lt $from -or $time -gt $observed) { continue }
+                if ($Matches[2] -eq 'search debounce dispatched') { $dispatch = $time }
+                elseif ($null -ne $dispatch -and $time -ge $dispatch) { $apply = $time }
+            }
+            if ($null -eq $apply) { Start-Sleep -Milliseconds 15 }
+        } until ($null -ne $apply -or $logWait.ElapsedMilliseconds -ge 350)
+        if ($null -ne $apply -and $null -ne $dispatch) {
+            $result['SearchSubmitToApplyMilliseconds'] = [Math]::Round(($apply - $dispatch).TotalMilliseconds,2)
+            $result['SearchSubmitToScreenMilliseconds'] = [Math]::Round(($observed - $dispatch).TotalMilliseconds,2)
+            $result['SearchUnder50Milliseconds'] = ($observed - $dispatch).TotalMilliseconds -lt 50
+        }
+    }
     $result['SearchQuery'] = $query
     $result['Success'] = $true
 } catch {

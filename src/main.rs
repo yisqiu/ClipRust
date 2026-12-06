@@ -10,6 +10,7 @@ mod monitor;
 mod paste;
 mod placement;
 mod runtime;
+mod search;
 mod system_settings;
 mod theme;
 mod tray;

@@ -72,3 +72,48 @@
 - 通过：置顶和普通记录交界、时间戳并列、取消置顶后继续分页均有自动测试；悬停、右键和现有快捷键分发通过回归测试。常规测试 34 项通过；隔离原生测试 8 项通过。Clippy 和 Release 构建通过。
 
 本地截图：`dist/perf-p2/test-output.png`、`dist/perf-p2/5000/process-explorer.png`、`dist/perf-p2/100000/process-explorer.png`。实测原始记录：两档目录下的 `measurement.json`。
+
+## P3：后台搜索与异步分页
+
+界面保留旧结果，150 ms 防抖结束后提交新请求。后台线程独占 SQLite 只读连接，以世代号淘汰过期回复，首页和后续页均最多 50 条；后续页沿用 keyset 游标。搜索不会占用 UI 写连接。前台输入和查询中的记录更新各自独立，查询期间发生写入时会重取受影响的快照。
+
+10 万条合成库，Release 后台从提交到接收（每个词 7 次，含连接启动样本，不含防抖及屏幕合成）：
+
+| 查询 | 命中页大小 | 中位数 (ms) | 范围 (ms) |
+|---|---:|---:|---:|
+| `Fixture` | 50 | 0.52 | 0.42–1.28 |
+| `10000` | 2 | 30.15 | 28.89–44.94 |
+| `P1NeedleNoMatch` | 0 | 29.89 | 28.86–31.77 |
+
+同一规模下，egui 逐字符输入的 21 帧均保留旧列表，最长一次布局和绘制命令生成为 1.01 ms（不含 GPU 合成）。Windows 桌面在无匹配词上另用屏幕像素确认结果；须将该端到端时间与后台查询时间分开观察。
+
+- 本地证据：`dist/perf-p3/test-output.png`、`dist/perf-p3/100000/search-window.png`。
+- 复测：设置 `CLIPRUST_P3_FIXTURE` 为独立夹具的数据库目录；分别运行 `cargo test --release --locked p3_search_fixture_timings -- --ignored --nocapture` 和 `cargo test --locked p3_input_frames_while_search_is_pending -- --ignored --nocapture`。实机取样用 `docs/perf-baseline.ps1 -Mode SearchOnly -Count 100000`，并指定独立夹具和候选 EXE。
+
+### Windows 桌面验收记录
+
+防抖重调度后的候选 SHA-256：`c975c532bee4ef9cca3be5fa389996e97b1e0dea861b09963f8175f1d3177aed`。
+10 万条、无结果词 `P1NeedleNoMatch`：P1 输入到画面为 575.08 ms，P3 该样本为 631.56 ms（防抖修正前 856.56 ms）。应用日志中，最后一批文本输入后 152.03 ms 提交查询，超出目标防抖约 2.00 ms；提交后 51.84 ms 应用结果。应用报出结果后，当前屏幕像素探针晚约 357.49 ms 才观测到变化。待用低开销探针复查这段延迟；桌面首页 50 ms 验收仍未通过。
+
+实机证据：`dist/perf-p3/100000/search-only.json`、`search-window.png`、`process-explorer.png`。正式实例已恢复。
+
+截图 PID 7264 拍于无结果全库搜索完成后：Private Bytes 536,916 KiB（524.33 MiB）、Working Set 613,272 KiB（598.90 MiB）。取样时点与 P1 可见静置不同；搜索读取的文件映射页会计入工作集。
+
+同一候选改用单次 BitBlt 探针复测：从输入发出到检测到绘制为 281.88 ms；末批输入至提交约 154.37 ms；提交至应用 45.24 ms，提交至屏幕探针约 59.38 ms，仍比 50 ms 门槛高约 9.4 ms。两类探针不直接用于计算提速比例。原 GetPixel 样本另存为 getpixel-search-only.json；BitBlt 结果存为 search-only.json。
+
+进一步加速候选在稀疏首页扫描时先用 SIMD 字面量匹配排除确定无匹配的记录，余下行仍由原参数化 LIKE 判定。预筛选 Release 验证：无结果词中位数 11.06 ms、稀有词 11.89 ms；中文、emoji、大小写、百分号、下划线、反斜杠及含 NUL 的兼容测试通过。待最终候选桌面复测。
+
+最终 Release 候选 SHA-256：c309ee1d4409365442f94ec117834d2a69a9c619d402d650bddf9dbc0c62497e。最终 Release 夹具复核（每词 7 次）：常见词中位 0.66 ms、稀有词 11.21 ms、无匹配 10.78 ms；21 帧逐字符输入的 egui 帧最长 0.14 ms。最终回归 36 通过、10 项按条件跳过（两项 10 万条夹具已单独通过）。截图：dist/perf-p3/final-test-output.png。
+
+最终源码在独立 Windows 窗口站的 8 项原生回归全部通过（剪贴板纯文本转换、20 次外部复制零额外 SELECT、原生光标定位和八方向拖拽等），原始输出：dist/perf-p3/final-isolated-tests.txt。
+
+### P3 最终桌面复测
+
+同一最终候选（SHA-256 `c309ee1d4409365442f94ec117834d2a69a9c619d402d650bddf9dbc0c62497e`），10 万条，独立冷启动，查询为 `P1NeedleNoMatch`。
+
+| 探针 | 提交查询到可见结果（ms）| 中位数（ms） |
+|---|---|---:|
+| BitBlt，8 ms 轮询 | 50.30、50.64、33.95、50.86 | 50.47 |
+| BitBlt，1 ms 轮询 | 34.37、54.73、29.65 | 34.37 |
+
+1 ms 探针下观察到的输入到画面时间（含防抖）为 223.94、252.28、249.06 ms；应用收到结果为 23.04、23.83、24.17 ms。最终桌面样本的中位数通过 50 ms 门槛；仍有一帧为 54.73 ms，不宣称最坏时延低于 50 ms。截图和实测原始数据在 `dist/perf-p3/100000`，正式 ClipRust 已恢复。

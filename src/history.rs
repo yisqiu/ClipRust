@@ -41,6 +41,10 @@ impl Feed {
             .lock()
             .expect("history write order poisoned")
     }
+    pub fn try_write_order(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        self.write_order.try_lock().ok()
+    }
+
     pub fn watch(&self, query: &str) -> u64 {
         let mut active = self.search.lock().expect("search context poisoned");
         if active.1 != query {
@@ -91,12 +95,16 @@ pub struct Page {
 impl Page {
     pub fn load(db: &Database, query: &str, filter: Filter) -> Result<Self> {
         let rows = db.page(query, filter, None)?;
-        Ok(Self {
+        Ok(Self::from_batch(rows))
+    }
+
+    pub fn from_batch(rows: Vec<RowLite>) -> Self {
+        Self {
             after: rows.last().map(RowLite::cursor),
             exhausted: rows.len() < PAGE_SIZE,
             rows,
             budget: PAGE_SIZE,
-        })
+        }
     }
 
     pub fn rows(&self) -> &[RowLite] {
@@ -112,6 +120,14 @@ impl Page {
             return Ok(0);
         }
         let batch = db.page(query, filter, self.after)?;
+        Ok(self.append(batch))
+    }
+
+    pub fn next_cursor(&self) -> Option<Cursor> {
+        if self.exhausted { None } else { self.after }
+    }
+
+    pub fn append(&mut self, batch: Vec<RowLite>) -> usize {
         let fetched = batch.len();
         self.exhausted = fetched < PAGE_SIZE;
         if let Some(last) = batch.last() {
@@ -119,7 +135,7 @@ impl Page {
         }
         self.budget = self.budget.saturating_add(PAGE_SIZE);
         self.rows.extend(batch);
-        Ok(fetched)
+        fetched
     }
 
     pub fn remove(&mut self, id: i64) {

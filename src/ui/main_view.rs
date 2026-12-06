@@ -7,7 +7,9 @@ use crate::{
     history::{Change, Feed, Page},
     hotkey::{Action as HotkeyAction, Hotkeys, Invocation, Shortcut},
     monitor::Monitor,
-    paste, system_settings,
+    paste,
+    search::{Query, Search},
+    system_settings,
     theme::{self, ACCENT, Palette, icons},
 };
 use eframe::egui::{
@@ -67,6 +69,12 @@ pub struct MainView {
     changes: Receiver<Change>,
     query_generation: u64,
     native_visible: bool,
+    search: Option<Search>,
+    search_ctx: Context,
+    search_generation: u64,
+    search_pending: bool,
+    revision: u64,
+    displayed: (String, Filter),
     perf_trace: bool,
     filter: Filter,
     query: String,
@@ -120,6 +128,12 @@ impl MainView {
             changes,
             query_generation: 0,
             native_visible: false,
+            search: None,
+            search_ctx: Context::default(),
+            search_generation: 0,
+            search_pending: false,
+            revision: 0,
+            displayed: (String::new(), Filter::All),
             perf_trace: std::env::var_os("CLIPRUST_PERF_TRACE").is_some_and(|v| v == "1"),
             filter: Filter::All,
             query: String::new(),
@@ -137,6 +151,7 @@ impl MainView {
     }
 
     pub fn attach_system(&mut self, ctx: &Context) -> crate::config::Result<()> {
+        self.search_ctx = ctx.clone();
         self.restart_services(ctx)?;
         crate::instance::set_dismiss_outside(self.config.hide_on_blur);
         let hotkeys = Hotkeys::start(ctx.clone())?;
@@ -341,6 +356,7 @@ impl MainView {
         }
         if storage_changed {
             while self.changes.try_recv().is_ok() {}
+            self.alternative = None;
             self.recent = Page::load(&self.db, "", Filter::All).map_err(|e| e.to_string())?;
             self.total = self.db.count().map_err(|e| e.to_string())?;
             self.refresh(true);
@@ -410,25 +426,103 @@ impl MainView {
     }
 
     fn refresh(&mut self, reset: bool) {
-        self.query_generation = self.feed.watch(&self.effective_query);
-        let old_index = self.selected_index().unwrap_or_default();
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.search_pending = false;
         if self.effective_query.is_empty() && self.filter == Filter::All {
             self.alternative = None;
+            self.displayed = (String::new(), Filter::All);
+            self.query_generation = self.feed.watch("");
+            self.select_after_search(reset);
         } else {
-            match Page::load(&self.db, &self.effective_query, self.filter) {
-                Ok(page) => self.alternative = Some(page),
-                Err(error) => {
-                    tracing::error!(%error, "history query failed");
-                    self.status = Some(self.tr("读取历史失败", "Unable to load history").into());
-                    return;
-                }
-            }
+            self.request_search(None, reset);
         }
+    }
+
+    fn select_after_search(&mut self, reset: bool) {
         if reset {
             self.selected = self.rows().first().map(|row| row.id);
             self.scroll_next = Some(0.0);
         } else {
-            self.ensure_selection(old_index);
+            self.ensure_selection(0);
+        }
+    }
+
+    fn search_error(&mut self, error: impl std::fmt::Display) {
+        tracing::error!(%error, "history query failed");
+        self.status = Some(self.tr("读取历史失败", "Unable to load history").into());
+    }
+
+    fn request_search(&mut self, after: Option<crate::db::Cursor>, reset: bool) {
+        if self.search.is_none() {
+            match Search::start(self.search_ctx.clone()) {
+                Ok(worker) => self.search = Some(worker),
+                Err(error) => {
+                    self.search_error(error);
+                    return;
+                }
+            }
+        }
+        self.search_pending = self.search.as_ref().unwrap().submit(Query {
+            generation: self.search_generation,
+            revision: self.revision,
+            directory: self.config.storage_dir.clone(),
+            text: self.effective_query.clone(),
+            filter: self.filter,
+            after,
+            reset,
+            submitted: Instant::now(),
+        });
+        if !self.search_pending {
+            self.search_error("search worker stopped");
+        }
+    }
+
+    fn receive_search(&mut self) {
+        while let Some(reply) = self
+            .search
+            .as_ref()
+            .and_then(|worker| worker.replies.try_recv().ok())
+        {
+            let query = reply.query;
+            if query.generation != self.search_generation {
+                continue;
+            }
+            self.search_pending = false;
+            if query.revision != self.revision {
+                let after = if query.after.is_some() {
+                    let Some(cursor) = self.alternative.as_ref().and_then(Page::next_cursor) else {
+                        continue;
+                    };
+                    Some(cursor)
+                } else {
+                    None
+                };
+                self.request_search(after, query.reset);
+                continue;
+            }
+            match reply.rows {
+                Ok(rows) => {
+                    if self.perf_trace {
+                        tracing::info!(
+                            elapsed_ms = query.submitted.elapsed().as_secs_f64() * 1000.0,
+                            found = rows.len(),
+                            continuation = query.after.is_some(),
+                            "background search applied"
+                        );
+                    }
+                    if query.after.is_some() {
+                        if let Some(page) = &mut self.alternative {
+                            page.append(rows);
+                        }
+                    } else {
+                        self.alternative = Some(Page::from_batch(rows));
+                        self.query_generation = self.feed.watch(&query.text);
+                        self.displayed = (query.text, query.filter);
+                        self.select_after_search(query.reset);
+                    }
+                }
+                Err(error) => self.search_error(error),
+            }
         }
     }
 
@@ -442,14 +536,21 @@ impl MainView {
     }
 
     fn next_page(&mut self) {
-        let result = if let Some(page) = self.alternative.as_mut() {
-            page.more(&self.db, &self.effective_query, self.filter)
-        } else {
-            self.recent.more(&self.db, "", Filter::All)
-        };
-        if let Err(error) = result {
-            tracing::error!(%error, "next history page failed");
-            self.status = Some(self.tr("读取历史失败", "Unable to load history").into());
+        if self.search_pending || self.debounce.is_some() {
+            return;
+        }
+        if let Some(page) = &self.alternative {
+            if self.displayed.0 == self.effective_query
+                && self.displayed.1 == self.filter
+                && let Some(cursor) = page.next_cursor()
+            {
+                self.request_search(Some(cursor), false);
+            }
+        } else if self.effective_query.is_empty()
+            && self.filter == Filter::All
+            && let Err(error) = self.recent.more(&self.db, "", Filter::All)
+        {
+            self.search_error(error);
         }
     }
 
@@ -477,12 +578,12 @@ impl MainView {
         }
         self.recent.upsert(row.clone());
         if let Some(page) = self.alternative.as_mut() {
-            let fits_filter = match self.filter {
+            let fits_filter = match self.displayed.1 {
                 Filter::All => true,
                 Filter::Favorites => row.favorite(),
                 Filter::Pinned => row.pinned(),
             };
-            let fits_query = self.effective_query.is_empty()
+            let fits_query = self.displayed.0.is_empty()
                 || new_match
                 || page.rows().iter().any(|old| old.id == row.id);
             if fits_filter && fits_query {
@@ -519,6 +620,7 @@ impl MainView {
             }
         }
         if captures > 0 || removed > 0 {
+            self.revision = self.revision.wrapping_add(1);
             tracing::debug!(
                 captures,
                 removed,
@@ -609,6 +711,9 @@ impl MainView {
             }
             Ok(())
         })();
+        if !matches!(action, RowAction::Preview) {
+            self.revision = self.revision.wrapping_add(1);
+        }
         if let Err(error) = result {
             tracing::error!(%error, "history action failed");
             self.status = Some(
@@ -788,6 +893,16 @@ impl MainView {
                     response.request_focus();
                 }
                 if response.changed() {
+                    if self.perf_trace {
+                        tracing::info!(
+                            input_bytes = self.query.len(),
+                            egui_dt_ms = ctx.input(|input| input.stable_dt) * 1000.0,
+                            pending = self.search_pending,
+                            "search input frame"
+                        );
+                    }
+                    self.search_generation = self.search_generation.wrapping_add(1);
+                    self.search_pending = false;
                     self.debounce = Some(Instant::now() + DEBOUNCE);
                     ctx.request_repaint_after(DEBOUNCE);
                 }
@@ -805,11 +920,11 @@ impl MainView {
                 }
                 if self.rows().is_empty() {
                     ui.centered_and_justified(|ui| {
-                        let message = if !self.effective_query.is_empty() {
+                        let message = if !self.displayed.0.is_empty() {
                             self.tr("没有匹配的记录", "No matching clips")
-                        } else if self.filter == Filter::Favorites {
+                        } else if self.displayed.1 == Filter::Favorites {
                             self.tr("暂无收藏", "No favorites yet")
-                        } else if self.filter == Filter::Pinned {
+                        } else if self.displayed.1 == Filter::Pinned {
                             self.tr("暂无置顶记录", "No pinned clips")
                         } else if self.config.listen_enabled {
                             self.tr(
@@ -961,7 +1076,15 @@ impl eframe::App for MainView {
             self.trim_recent();
         }
         self.native_visible = visible;
-        self.receive_changes();
+        {
+            let feed = self.feed.clone();
+            if let Some(_order) = feed.try_write_order() {
+                self.receive_changes();
+                self.receive_search();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(8));
+            }
+        }
         if self.settings.is_some() {
             self.settings_view(ctx);
             return;
@@ -972,10 +1095,21 @@ impl eframe::App for MainView {
             self.target = Some(target);
         }
         let now = Instant::now();
-        if self.debounce.is_some_and(|at| now >= at) {
-            self.debounce = None;
-            self.effective_query = self.query.clone();
-            self.refresh(true);
+        if let Some(deadline) = self.debounce {
+            if now >= deadline {
+                self.debounce = None;
+                self.effective_query = self.query.clone();
+                if self.perf_trace {
+                    tracing::info!(
+                        overdue_ms = now.duration_since(deadline).as_secs_f64() * 1000.0,
+                        "search debounce dispatched"
+                    );
+                }
+                self.refresh(true);
+            } else {
+                // An intervening input or paint can replace the scheduled wake.
+                ctx.request_repaint_after(deadline.duration_since(now));
+            }
         }
         if visible {
             ctx.request_repaint_after(Duration::from_secs(60));
@@ -1242,6 +1376,94 @@ fn tr<'a>(lang: Language, zh: &'a str, en: &'a str) -> &'a str {
 mod tests {
     use super::*;
 
+    fn await_search(view: &mut MainView) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while view.search_pending && Instant::now() < deadline {
+            view.receive_changes();
+            view.receive_search();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!view.search_pending, "search reply timed out");
+    }
+
+    #[test]
+    fn search_preserves_old_rows_discards_stale_replies_and_paginates() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        for i in 0..120 {
+            db.capture(&format!("new result {i}"), "fixture").unwrap();
+        }
+        let old = db.capture("old result", "fixture").unwrap();
+        let config = Config::defaults(dir.path().to_path_buf());
+        let mut view = MainView::new(Store::system().unwrap(), config, db, None).unwrap();
+        view.effective_query = "old".into();
+        view.refresh(true);
+        await_search(&mut view);
+        assert_eq!(view.rows()[0].id, old);
+        view.effective_query = "obsolete".into();
+        view.refresh(true);
+        view.effective_query = "new".into();
+        view.refresh(true);
+        assert_eq!(view.rows()[0].id, old);
+        await_search(&mut view);
+        assert_eq!(view.rows().len(), 50);
+        assert!(view.rows().iter().all(|row| row.preview.starts_with("new")));
+        view.next_page();
+        assert_eq!(view.rows().len(), 50);
+        await_search(&mut view);
+        view.next_page();
+        await_search(&mut view);
+        assert_eq!(view.rows().len(), 120);
+        assert!(
+            view.rows()
+                .windows(2)
+                .all(|pair| pair[0].cursor() > pair[1].cursor())
+        );
+        assert_eq!(view.db.select_count(), 2);
+    }
+
+    #[test]
+    #[ignore = "requires the independent 100000-row performance fixture"]
+    fn p3_input_frames_while_search_is_pending() {
+        let directory = std::path::PathBuf::from(std::env::var_os("CLIPRUST_P3_FIXTURE").unwrap());
+        let db = Database::open_read_only(&directory).unwrap();
+        let config = Config::defaults(directory);
+        let mut view = MainView::new(Store::system().unwrap(), config, db, None).unwrap();
+        assert_eq!(view.total, 100_000);
+        let first = view.rows()[0].id;
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        let input = |events| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(480.0, 560.0))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input(vec![]), |ctx| {
+            ctx.memory_mut(|memory| memory.request_focus(Id::new(SEARCH)));
+            view.render(ctx);
+        });
+        let mut max_ms = 0_f64;
+        for letter in "search follows typing".chars() {
+            view.effective_query = "P1NeedleNoMatch".into();
+            view.refresh(true);
+            assert!(view.search_pending);
+            let start = Instant::now();
+            let _ = ctx.run(input(vec![egui::Event::Text(letter.to_string())]), |ctx| {
+                view.render(ctx)
+            });
+            max_ms = max_ms.max(start.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(view.rows()[0].id, first);
+        }
+        assert_eq!(view.query, "search follows typing");
+        println!(
+            "P3 input: {} frames on {} clips; max egui render {:.2} ms, old rows retained",
+            view.query.len(),
+            view.total,
+            max_ms
+        );
+        assert!(max_ms < 50.0, "input frame exceeded 50 ms");
+    }
+
     #[test]
     fn returning_to_all_keeps_the_hot_cache_and_local_actions_skip_reads() {
         let dir = tempfile::tempdir().unwrap();
@@ -1260,17 +1482,18 @@ mod tests {
         assert_eq!(view.db.select_count(), first);
         view.filter = Filter::Favorites;
         view.refresh(true);
+        await_search(&mut view);
         assert!(view.alternative.is_some());
         assert_eq!(view.rows().len(), 1);
         assert_eq!(view.rows()[0].id, id);
-        assert_eq!(view.db.select_count(), first + 1);
+        assert_eq!(view.db.select_count(), first);
         view.filter = Filter::All;
         view.refresh(true);
         assert!(view.alternative.is_none());
         assert_eq!(view.rows().len(), crate::db::PAGE_SIZE);
         assert_eq!(view.rows()[0].id, id);
         view.execute(id, RowAction::Delete);
-        assert_eq!(view.db.select_count(), first + 1);
+        assert_eq!(view.db.select_count(), first);
         assert_eq!(view.total, 124);
         assert!(view.rows().iter().all(|row| row.id != id));
     }
@@ -1283,6 +1506,7 @@ mod tests {
         let mut view = MainView::new(Store::system().unwrap(), config, db, None).unwrap();
         view.effective_query = "needle%_".into();
         view.refresh(true);
+        await_search(&mut view);
         let before = view.db.select_count();
         let raw = format!("{}Needle%_", "x".repeat(420));
         let capture = view.db.capture_row(&raw, "fixture").unwrap();

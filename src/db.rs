@@ -151,6 +151,29 @@ fn search_pattern(query: &str) -> String {
     pattern
 }
 
+// SQLite's default LIKE folds ASCII case only. Use a fast byte-level
+// rejection of literal nonmatches before the definitive SQLite LIKE check.
+fn contains_ascii_folded(text: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    if first.is_ascii_alphabetic() {
+        memchr::memchr2_iter(first.to_ascii_lowercase(), first.to_ascii_uppercase(), text).any(
+            |start| {
+                text.get(start + 1..)
+                    .and_then(|tail| tail.get(..rest.len()))
+                    .is_some_and(|tail| tail.eq_ignore_ascii_case(rest))
+            },
+        )
+    } else {
+        memchr::memchr_iter(first, text).any(|start| {
+            text.get(start + 1..)
+                .and_then(|tail| tail.get(..rest.len()))
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(rest))
+        })
+    }
+}
+
 impl Database {
     pub fn open(dir: &Path) -> Result<Self> {
         fs::create_dir_all(dir)?;
@@ -180,6 +203,32 @@ impl Database {
         Ok(Self {
             conn,
             last_write: Cell::new(last_write),
+            selects: Cell::new(0),
+        })
+    }
+
+    pub fn open_read_only(dir: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            dir.join(DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        conn.busy_timeout(Duration::from_secs(2))?;
+        // File-backed pages keep a sparse substring scan from copying every
+        // SQLite page into the reader cache; cap the mapped address range.
+        conn.pragma_update(None, "mmap_size", 128 * 1024 * 1024)?;
+        conn.create_scalar_function(
+            "clip_contains",
+            2,
+            rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |context| {
+                let text = context.get_raw(0).as_bytes()?;
+                let needle = context.get_raw(1).as_bytes()?;
+                Ok(contains_ascii_folded(text, needle))
+            },
+        )?;
+        Ok(Self {
+            conn,
+            last_write: Cell::new(0),
             selects: Cell::new(0),
         })
     }
@@ -235,9 +284,53 @@ impl Database {
 
     pub fn page(&self, query: &str, filter: Filter, after: Option<Cursor>) -> Result<Vec<RowLite>> {
         self.record_select();
-        let mut sql = String::from(
-            "SELECT id,last_used_at,favorite,pinned,substr(content,1,400) FROM clips WHERE 1=1",
-        );
+        Self::query_page(&self.conn, query, filter, after, "")
+    }
+
+    pub fn background_page(
+        &self,
+        query: &str,
+        filter: Filter,
+        after: Option<Cursor>,
+    ) -> Result<Vec<RowLite>> {
+        if query.is_empty() || filter != Filter::All || after.is_some() {
+            return self.page(query, filter, after);
+        }
+        // Dense results stop in the indexed head. A sparse first page instead
+        // scans in table order for locality. Evaluate both in one snapshot.
+        let snapshot = self.conn.unchecked_transaction()?;
+        let head = Self::query_page(
+            &snapshot,
+            query,
+            filter,
+            None,
+            " WHERE id IN (SELECT id FROM clips ORDER BY pinned DESC,last_used_at DESC,id DESC LIMIT 256)",
+        )?;
+        if head.len() == PAGE_SIZE {
+            return Ok(head);
+        }
+        Self::query_page(&snapshot, query, filter, None, " NOT INDEXED")
+    }
+
+    fn query_page(
+        conn: &Connection,
+        query: &str,
+        filter: Filter,
+        after: Option<Cursor>,
+        plan: &str,
+    ) -> Result<Vec<RowLite>> {
+        let mut sql =
+            String::from("SELECT id,last_used_at,favorite,pinned,substr(content,1,400) FROM clips");
+        if plan.starts_with(" WHERE") {
+            sql.push_str(plan);
+        } else {
+            sql.push_str(plan);
+            sql.push_str(" WHERE 1=1");
+        }
+        let fast_reject = plan == " NOT INDEXED" && !query.contains('\0');
+        if fast_reject {
+            sql.push_str(" AND clip_contains(content, ?6)");
+        }
         let pattern = (!query.is_empty()).then(|| search_pattern(query));
         if pattern.is_some() {
             sql.push_str(r" AND content LIKE ?1 ESCAPE '\'");
@@ -248,8 +341,8 @@ impl Database {
         }
         sql.push_str(" ORDER BY pinned DESC,last_used_at DESC,id DESC LIMIT ?5");
         let (pinned, stamp, id) = after.unwrap_or_default();
-        let mut statement = self.conn.prepare_cached(&sql)?;
-        let result = statement.query_map(params![pattern, pinned, stamp, id, PAGE_SIZE], |r| {
+        let mut statement = conn.prepare_cached(&sql)?;
+        let render = |r: &rusqlite::Row<'_>| {
             let text: String = r.get(4)?;
             Ok(RowLite::new(
                 r.get(0)?,
@@ -258,7 +351,15 @@ impl Database {
                 r.get(3)?,
                 &text,
             ))
-        })?;
+        };
+        let result = if fast_reject {
+            statement.query_map(
+                params![pattern, pinned, stamp, id, PAGE_SIZE, query],
+                render,
+            )?
+        } else {
+            statement.query_map(params![pattern, pinned, stamp, id, PAGE_SIZE], render)?
+        };
         Ok(result.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -592,6 +693,30 @@ mod tests {
         assert_eq!(rows[0].copy_count, 2);
         assert!(rows[0].favorite);
         assert!(rows[0].last_used_at > rows[0].created_at);
+    }
+
+    #[test]
+    fn fast_read_only_search_keeps_literal_like_results_and_rejects_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = Database::open(dir.path()).unwrap();
+        for text in [
+            "mixed CaSe",
+            "含%_中文😀内容",
+            "row with back\\slash",
+            "prefix\0suffix",
+            "something else",
+        ] {
+            writer.capture(text, "test").unwrap();
+        }
+        let reader = Database::open_read_only(dir.path()).unwrap();
+        assert!(reader.capture("reader must not write", "test").is_err());
+        for text in ["case", "中文😀", "%_", "\\", "prefix\0suffix", "missing"] {
+            let expected = writer.page(text, Filter::All, None).unwrap();
+            assert_eq!(
+                reader.background_page(text, Filter::All, None).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]

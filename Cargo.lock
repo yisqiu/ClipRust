@@ -562,6 +562,7 @@ name = "cliprust"
 version = "0.1.10"
 dependencies = [
  "eframe",
+ "memchr",
  "rusqlite",
  "serde",
  "sha2",
