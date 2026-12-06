@@ -58,7 +58,7 @@ pub struct Window {
 impl Default for Window {
     fn default() -> Self {
         Self {
-            width: 480.0,
+            width: 520.0,
             height: 560.0,
             x: None,
             y: None,
@@ -134,7 +134,7 @@ impl Config {
         self.window.width = if original.width.is_finite() {
             original.width.clamp(320.0, 3840.0)
         } else {
-            480.0
+            520.0
         };
         self.window.height = if original.height.is_finite() {
             original.height.clamp(300.0, 2160.0)

@@ -3,7 +3,10 @@ use eframe::egui::Context;
 use std::{
     io,
     ptr::null_mut,
-    sync::mpsc::{self, Receiver, Sender, SyncSender},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender, SyncSender},
+    },
     thread::{self, JoinHandle},
 };
 use windows_sys::Win32::{
@@ -12,14 +15,18 @@ use windows_sys::Win32::{
     UI::{
         Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
         Input::KeyboardAndMouse::{
-            MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
-            UnregisterHotKey,
+            GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+            KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+            MOD_WIN, RegisterHotKey, SendInput, UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU,
+            VK_RWIN,
         },
         WindowsAndMessaging::{
-            CallNextHookEx, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GetAncestor, GetMessageW, HC_ACTION,
-            IsWindowVisible, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-            SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP,
-            WM_HOTKEY, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WindowFromPoint,
+            CallNextHookEx, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GetAncestor, GetForegroundWindow,
+            GetMessageW, HC_ACTION, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG,
+            MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
+            UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP,
+            WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN,
+            WindowFromPoint,
         },
     },
 };
@@ -28,6 +35,90 @@ const CHANGE: u32 = WM_APP + 17;
 const OUTSIDE_CLICK: u32 = WM_APP + 18;
 
 const FOREGROUND_CHANGED: u32 = WM_APP + 19;
+
+const TYPE_TO_SEARCH: u32 = WM_APP + 20;
+static SEARCH_ARMED: AtomicBool = AtomicBool::new(false);
+
+pub fn arm_search(armed: bool) {
+    SEARCH_ARMED.store(armed, Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy)]
+pub struct SearchKey {
+    pub owner: isize,
+    vk: u16,
+    scan: u16,
+    extended: bool,
+}
+
+impl SearchKey {
+    pub fn replay(self, to_cliprust: bool) {
+        let matches_target = if to_cliprust {
+            instance::owns_foreground()
+        } else {
+            unsafe { GetForegroundWindow() as isize == self.owner }
+        };
+        if !matches_target {
+            return;
+        }
+        let flags = if self.scan != 0 {
+            KEYEVENTF_SCANCODE
+        } else {
+            0
+        } | if self.extended {
+            KEYEVENTF_EXTENDEDKEY
+        } else {
+            0
+        };
+        let input = [flags, flags | KEYEVENTF_KEYUP].map(|dw_flags| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: if self.scan == 0 { self.vk } else { 0 },
+                    wScan: self.scan,
+                    dwFlags: dw_flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+        unsafe {
+            SendInput(2, input.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+}
+
+fn is_search_character(vk: u32) -> bool {
+    matches!(vk, 0x30..=0x39 | 0x41..=0x5a | 0x60..=0x69 | 0xba..=0xc0 | 0xdb..=0xde | 0xe2)
+}
+
+// While the summoned popup is visibly waiting for input, hand off only
+// the opening printable key. All other input and modified shortcuts pass.
+unsafe extern "system" fn type_to_search(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32
+        && w as u32 == WM_KEYDOWN
+        && l != 0
+        && SEARCH_ARMED.load(Ordering::Relaxed)
+    {
+        let event = unsafe { &*(l as *const KBDLLHOOKSTRUCT) };
+        if is_search_character(event.vkCode)
+            && ![VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+                .into_iter()
+                .any(|key| unsafe { GetAsyncKeyState(i32::from(key)) < 0 })
+            && let Some(owner) = instance::passive_search_owner()
+        {
+            arm_search(false);
+            let key = event.vkCode | (event.scanCode << 8) | ((event.flags & LLKHF_EXTENDED) << 24);
+            if unsafe {
+                PostThreadMessageW(GetCurrentThreadId(), TYPE_TO_SEARCH, key as usize, owner)
+            } != 0
+            {
+                return 1;
+            }
+        }
+    }
+    unsafe { CallNextHookEx(null_mut(), code, w, l) }
+}
 
 unsafe extern "system" fn foreground_changed(
     _: HWINEVENTHOOK,
@@ -111,6 +202,7 @@ pub enum Action {
 pub enum Invocation {
     Show(Option<paste::Target>),
     Hide,
+    Search(SearchKey),
 }
 type Change = (Action, Option<Shortcut>, SyncSender<io::Result<()>>);
 
@@ -139,6 +231,10 @@ impl Hotkeys {
                 if mouse_hook.is_null() {
                     tracing::warn!(error = %io::Error::last_os_error(), "outside click observer unavailable");
                 }
+                let type_hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(type_to_search), GetModuleHandleW(null_mut()), 0) };
+                if type_hook.is_null() {
+                    tracing::warn!(error = %io::Error::last_os_error(), "type-to-search observer unavailable");
+                }
                 let foreground_hook = unsafe { SetWinEventHook(
                     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, null_mut(),
                     Some(foreground_changed), 0, 0, WINEVENT_OUTOFCONTEXT,
@@ -162,6 +258,14 @@ impl Hotkeys {
                             crate::diagnostics::event("window_hidden_foreground_changed");
                             let _ = activations.send(Invocation::Hide);
                             crate::instance::wake_ui(&ctx);
+                        }
+                        TYPE_TO_SEARCH => {
+                            let packed = msg.wParam as u32;
+                            let key = SearchKey { owner: msg.lParam, vk: (packed & 0xff) as u16,
+                                scan: ((packed >> 8) & 0xffff) as u16, extended: packed >> 24 != 0 };
+                            if activations.send(Invocation::Search(key)).is_ok() {
+                                crate::instance::wake_ui(&ctx);
+                            }
                         }
                         CHANGE => {
                             if let Ok((action, want, reply)) = command_rx.try_recv() {
@@ -206,6 +310,9 @@ impl Hotkeys {
                 }
                 if !foreground_hook.is_null() {
                     unsafe { UnhookWinEvent(foreground_hook); }
+                }
+                if !type_hook.is_null() {
+                    unsafe { UnhookWindowsHookEx(type_hook); }
                 }
                 if !mouse_hook.is_null() {
                     unsafe { UnhookWindowsHookEx(mouse_hook); }

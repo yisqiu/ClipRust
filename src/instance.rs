@@ -7,7 +7,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, RECT},
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
-    System::Threading::CreateMutexW,
+    System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId},
     UI::WindowsAndMessaging::{
         FindWindowW, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
         GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible,
@@ -207,6 +207,48 @@ pub fn activate_for_input() {
         );
         SetForegroundWindow(window);
     }
+}
+
+pub fn passive_search_owner() -> Option<isize> {
+    if !is_passive() {
+        return None;
+    }
+    let owner = OWNER.load(Ordering::Relaxed);
+    let window = own_window();
+    (owner != 0
+        && !window.is_null()
+        && unsafe { IsWindowVisible(window) != 0 && GetForegroundWindow() as isize == owner })
+    .then_some(owner)
+}
+
+pub fn owns_foreground() -> bool {
+    let window = own_window();
+    !window.is_null() && unsafe { GetForegroundWindow() == window }
+}
+
+pub fn activate_for_search(owner: isize) -> bool {
+    if passive_search_owner() != Some(owner) {
+        return false;
+    }
+    activate_for_input();
+    if owns_foreground() {
+        return true;
+    }
+    // Only after an explicit keystroke for the visible popup: join input
+    // queues just long enough to move focus, and detach before replaying it.
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground as isize != owner {
+            return false;
+        }
+        let from = GetCurrentThreadId();
+        let to = GetWindowThreadProcessId(foreground, ptr::null_mut());
+        if to != 0 && from != to && AttachThreadInput(from, to, 1) != 0 {
+            SetForegroundWindow(own_window());
+            AttachThreadInput(from, to, 0);
+        }
+    }
+    owns_foreground()
 }
 
 pub fn passive_owner_changed() -> bool {

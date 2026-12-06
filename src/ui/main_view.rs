@@ -79,6 +79,7 @@ pub struct MainView {
     displayed: (String, Filter),
     perf_trace: bool,
     filter: Filter,
+    search_visible: bool,
     query: String,
     effective_query: String,
     debounce: Option<Instant>,
@@ -140,6 +141,7 @@ impl MainView {
             displayed: (String::new(), Filter::All),
             perf_trace: std::env::var_os("CLIPRUST_PERF_TRACE").is_some_and(|v| v == "1"),
             filter: Filter::All,
+            search_visible: false,
             query: String::new(),
             effective_query: String::new(),
             debounce: None,
@@ -762,10 +764,29 @@ impl MainView {
         }
         Ok(Some(stamp))
     }
+    fn open_search(&mut self, ctx: &Context) {
+        self.search_visible = true;
+        crate::hotkey::arm_search(false);
+        ctx.memory_mut(|mem| mem.request_focus(Id::new(SEARCH)));
+    }
+
+    fn close_search(&mut self) {
+        if std::mem::take(&mut self.search_visible) {
+            self.debounce = None;
+            self.query.clear();
+            self.effective_query.clear();
+            self.refresh(true);
+        }
+    }
+
     fn commands(&mut self, ctx: &Context) {
-        for command in keys(ctx) {
+        let editing = self.search_visible && ctx.memory(|mem| mem.has_focus(Id::new(SEARCH)));
+        for command in keys_with_search_focus(ctx, editing) {
             match command {
-                Command::Search => ctx.memory_mut(|mem| mem.request_focus(Id::new(SEARCH))),
+                Command::Search => {
+                    crate::instance::activate_for_input();
+                    self.open_search(ctx);
+                }
                 Command::Previous => self.move_selection(false),
                 Command::Next => self.move_selection(true),
                 Command::Hide => {
@@ -791,6 +812,8 @@ impl MainView {
     }
 
     fn close_history(&mut self, ctx: &Context) {
+        self.close_search();
+        crate::hotkey::arm_search(false);
         self.trim_recent();
         crate::instance::set_pinned(false);
         crate::instance::hide_own_window();
@@ -873,6 +896,18 @@ impl MainView {
                         {
                             self.open_settings();
                         }
+                        let search =
+                            Button::new(RichText::new("\u{e721}").font(FontId::new(14.0, icons())))
+                                .frame(false);
+                        let label = self.tr("搜索剪贴板", "Search clipboard");
+                        let button = ui.add(search);
+                        button.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
+                        });
+                        if button.on_hover_text(label).clicked() {
+                            crate::instance::activate_for_input();
+                            self.open_search(ctx);
+                        }
                         if let Some(status) = &self.status {
                             ui.add(
                                 Label::new(RichText::new(status).size(12.0).color(p.muted))
@@ -891,40 +926,42 @@ impl MainView {
         }) {
             super::window_frame::toggle_width(crate::instance::own_window());
         }
-        TopBottomPanel::bottom("history-search")
-            .frame(
-                Frame::new()
-                    .fill(p.surface)
-                    .inner_margin(egui::Margin::symmetric(12, 9))
-                    .stroke(Stroke::new(1.0_f32, p.border)),
-            )
-            .show(ctx, |ui| {
-                let hint = self.tr("搜索剪贴板", "Search clipboard");
-                let response = ui.add_sized(
-                    [ui.available_width(), 30.0],
-                    TextEdit::singleline(&mut self.query)
-                        .id(Id::new(SEARCH))
-                        .hint_text(hint)
-                        .font(FontId::proportional(14.0)),
-                );
-                if response.clicked() && crate::instance::is_passive() {
-                    crate::instance::activate_for_input();
-                    response.request_focus();
-                }
-                if response.changed() {
-                    if self.perf_trace {
-                        tracing::info!(
-                            input_bytes = self.query.len(),
-                            egui_dt_ms = ctx.input(|input| input.stable_dt) * 1000.0,
-                            pending = self.search_pending,
-                            "search input frame"
-                        );
+        if self.search_visible {
+            TopBottomPanel::bottom("history-search")
+                .frame(
+                    Frame::new()
+                        .fill(p.surface)
+                        .inner_margin(egui::Margin::symmetric(12, 9))
+                        .stroke(Stroke::new(1.0_f32, p.border)),
+                )
+                .show(ctx, |ui| {
+                    let hint = self.tr("搜索剪贴板", "Search clipboard");
+                    let response = ui.add_sized(
+                        [ui.available_width(), 30.0],
+                        TextEdit::singleline(&mut self.query)
+                            .id(Id::new(SEARCH))
+                            .hint_text(hint)
+                            .font(FontId::proportional(14.0)),
+                    );
+                    if response.clicked() && crate::instance::is_passive() {
+                        crate::instance::activate_for_input();
+                        response.request_focus();
                     }
-                    self.search_generation = self.search_generation.wrapping_add(1);
-                    self.search_pending = false;
-                    self.debounce = Some(Instant::now() + DEBOUNCE);
-                }
-            });
+                    if response.changed() {
+                        if self.perf_trace {
+                            tracing::info!(
+                                input_bytes = self.query.len(),
+                                egui_dt_ms = ctx.input(|input| input.stable_dt) * 1000.0,
+                                pending = self.search_pending,
+                                "search input frame"
+                            );
+                        }
+                        self.search_generation = self.search_generation.wrapping_add(1);
+                        self.search_pending = false;
+                        self.debounce = Some(Instant::now() + DEBOUNCE);
+                    }
+                });
+        }
         CentralPanel::default()
             .frame(Frame::new().fill(p.surface).inner_margin(egui::Margin {
                 left: 6,
@@ -1088,6 +1125,7 @@ impl eframe::App for MainView {
         }
         self.remember_window(ctx);
         self.tray_actions(ctx);
+        let mut opening_key = None;
         match self.hotkeys.as_ref().and_then(Hotkeys::invocation) {
             Some(Invocation::Show(target)) => {
                 // A focus-lost event from the preceding search/settings frame
@@ -1096,6 +1134,17 @@ impl eframe::App for MainView {
                 self.target = target;
                 self.show_passive(ctx);
             }
+            Some(Invocation::Search(key)) => {
+                if self.settings.is_none()
+                    && self.full_preview.is_none()
+                    && crate::instance::activate_for_search(key.owner)
+                {
+                    self.open_search(ctx);
+                    opening_key = Some(key);
+                } else {
+                    key.replay(false);
+                }
+            }
             Some(Invocation::Hide) if !crate::instance::is_pinned() => self.close_history(ctx),
             Some(Invocation::Hide) => {}
             None => {}
@@ -1103,6 +1152,7 @@ impl eframe::App for MainView {
         self.handle_blur(ctx);
         let visible = crate::instance::is_own_window_visible();
         if self.native_visible && !visible {
+            self.close_search();
             self.trim_recent();
         }
         self.native_visible = visible;
@@ -1120,10 +1170,12 @@ impl eframe::App for MainView {
             tracing::info!(visible, "P4 UI update");
         }
         if !visible {
+            crate::hotkey::arm_search(false);
             super::window_frame::schedule_repaint(None);
             return;
         }
         if self.settings.is_some() {
+            crate::hotkey::arm_search(false);
             self.settings_view(ctx);
             super::window_frame::schedule_repaint(retry);
             return;
@@ -1147,9 +1199,34 @@ impl eframe::App for MainView {
         {
             self.full_preview = None;
         } else if self.full_preview.is_none() {
-            self.commands(ctx);
+            if self.search_visible
+                && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+            {
+                self.close_search();
+                ctx.memory_mut(|mem| mem.surrender_focus(Id::new(SEARCH)));
+            } else {
+                if !self.search_visible
+                    && ctx.input(|input| {
+                        input.events.iter().any(|event| {
+                    matches!(event, egui::Event::Text(text) if !text.trim().is_empty())
+                })
+                    })
+                {
+                    self.open_search(ctx);
+                }
+                self.commands(ctx);
+            }
         }
         self.render(ctx);
+        if let Some(key) = opening_key {
+            key.replay(true);
+        }
+        crate::hotkey::arm_search(
+            !self.search_visible
+                && self.settings.is_none()
+                && self.full_preview.is_none()
+                && crate::instance::is_passive(),
+        );
         if std::mem::take(&mut self.cleanup_on_first_frame)
             && let Err(error) = self.start_cleanup(ctx)
         {
@@ -1180,7 +1257,12 @@ impl eframe::App for MainView {
     }
 }
 
+#[cfg(test)]
 fn keys(ctx: &Context) -> Vec<Command> {
+    keys_with_search_focus(ctx, false)
+}
+
+fn keys_with_search_focus(ctx: &Context, editing: bool) -> Vec<Command> {
     ctx.input_mut(|input| {
         [
             (Modifiers::CTRL, Key::F, Command::Search),
@@ -1194,6 +1276,9 @@ fn keys(ctx: &Context) -> Vec<Command> {
         ]
         .into_iter()
         .filter_map(|(modifiers, key, command)| {
+            if editing && command == Command::Delete {
+                return None;
+            }
             input.consume_key(modifiers, key).then_some(command)
         })
         .collect()
@@ -1541,7 +1626,7 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run(input(vec![]), |ctx| {
-            ctx.memory_mut(|memory| memory.request_focus(Id::new(SEARCH)));
+            view.open_search(ctx);
             view.render(ctx);
         });
         let mut max_ms = 0_f64;
