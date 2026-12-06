@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateSet('Seed','Check','Measure','Search','SearchOnly','Idle','Visible','Interaction')][string]$Mode = 'Seed',
+    [ValidateSet('Seed','Check','Measure','Search','SearchOnly','Idle','Visible','Interaction','Final')][string]$Mode = 'Seed',
     [ValidateSet(5000,100000)][int]$Count = 5000,
     [string]$FixtureRoot = (Join-Path (Split-Path $PSScriptRoot) 'dist\perf-fixtures'),
     [string]$Executable = (Join-Path (Split-Path $PSScriptRoot) 'dist\ClipRust-v0.1.10.exe'),
@@ -314,7 +314,7 @@ $si = [Diagnostics.ProcessStartInfo]::new((Resolve-Path $Executable).Path)
 $si.UseShellExecute = $false
 $si.Environment['APPDATA'] = $roaming
 $si.Environment['LOCALAPPDATA'] = $local
-if ($Mode -eq 'SearchOnly') { $si.Environment['CLIPRUST_PERF_TRACE'] = '1' }
+if ($Mode -in 'SearchOnly','Final') { $si.Environment['CLIPRUST_PERF_TRACE'] = '1' }
 if ($Mode -eq 'Idle') { $si.Environment['CLIPRUST_PERF_FRAMES'] = '1' }
 $result = [ordered]@{
     RecordedAt = (Get-Date).ToString('o')
@@ -322,7 +322,7 @@ $result = [ordered]@{
     SHA256 = (Get-FileHash -LiteralPath $si.FileName).Hash
     HiddenTargetSeconds = $HiddenSeconds
 }
-$out = Join-Path $case $(if ($Mode -eq 'SearchOnly') { 'search-only.json' } elseif ($Mode -eq 'Idle') { 'idle.json' } elseif ($Mode -eq 'Visible') { 'visible.json' } elseif ($Mode -eq 'Interaction') { 'interaction.json' } else { 'measurement.json' })
+$out = Join-Path $case $(if ($Mode -eq 'SearchOnly') { 'search-only.json' } elseif ($Mode -eq 'Idle') { 'idle.json' } elseif ($Mode -eq 'Visible') { 'visible.json' } elseif ($Mode -eq 'Interaction') { 'interaction.json' } elseif ($Mode -eq 'Final') { 'final.json' } else { 'measurement.json' })
 $fixture = $null
 $owner = $null
 $other = $null
@@ -460,6 +460,39 @@ try {
         $result['Success'] = $true
         return
     }
+    if ($Mode -eq 'Final') {
+        $result['FirstFrameMilliseconds'] = [Math]::Round($timer.Elapsed.TotalMilliseconds,2)
+        Start-Sleep -Milliseconds 700
+        $result['Visible'] = Read-Process $fixture.Id
+        if (![ClipPerf]::CloseClick($hwnd)) { throw 'Could not click verified close button.' }
+        Wait-Condition { ![ClipPerf]::IsWindowVisible($hwnd) } 2500 'Final benchmark hide'
+        $hiddenClock = [Diagnostics.Stopwatch]::StartNew()
+        $hiddenAt = [DateTimeOffset]::UtcNow
+        $start = Read-Process $fixture.Id
+        $cyclesStart = 0UL
+        if (![ClipPerf]::QueryProcessCycleTime($fixture.Handle,[ref]$cyclesStart)) { throw 'Initial hidden cycles unavailable.' }
+        Start-Sleep -Milliseconds 27000
+        $result['Hidden27Seconds'] = Read-Process $fixture.Id
+        Start-Sleep -Milliseconds 7000
+        $result['Hidden34Seconds'] = Read-Process $fixture.Id
+        $remaining = ($HiddenSeconds * 1000) - $hiddenClock.Elapsed.TotalMilliseconds
+        if ($remaining -gt 0) { Start-Sleep -Milliseconds ([int][Math]::Ceiling($remaining)) }
+        if ([ClipPerf]::IsWindowVisible($hwnd)) { throw 'Fixture became visible during the hidden interval.' }
+        $result['Hidden'] = Read-Process $fixture.Id
+        $result['HiddenElapsedMilliseconds'] = [Math]::Round($hiddenClock.Elapsed.TotalMilliseconds,2)
+        $result['HiddenCpuDeltaMilliseconds'] = $result.Hidden.CpuMilliseconds - $start.CpuMilliseconds
+        $cyclesEnd = 0UL
+        if (![ClipPerf]::QueryProcessCycleTime($fixture.Handle,[ref]$cyclesEnd)) { throw 'Final hidden cycles unavailable.' }
+        $result['HiddenCyclesDelta'] = $cyclesEnd - $cyclesStart
+        $trimCount = @(Get-Content -LiteralPath (Join-Path $roaming 'ClipRust/lifecycle.log') -Tail 500 |
+            Where-Object { $_ -match ('session='+$fixture.Id+'-\d+ working_set_trimmed$') } |
+            Where-Object { $_ -match '^unix_ms=(\d+)' -and [long]$Matches[1] -ge $hiddenAt.ToUnixTimeMilliseconds() }).Count
+        $result['WorkingSetTrimEvents'] = $trimCount
+        $timer.Restart()
+        [ClipPerf]::WinV()
+        Wait-Condition { [ClipPerf]::HasFrameFast($hwnd,$true) } 3000 'Win+V rendered result' 1
+        $result['SummonMilliseconds'] = [Math]::Round($timer.Elapsed.TotalMilliseconds,2)
+    }
     if ($Mode -eq 'Measure') {
     $result['FirstFrameMilliseconds'] = [Math]::Round($timer.Elapsed.TotalMilliseconds,2)
     Start-Sleep -Milliseconds 700
@@ -487,7 +520,7 @@ try {
     $result['SearchSentAt'] = [DateTimeOffset]::UtcNow.ToString('o')
     [ClipPerf]::Type($query)
     $result['SearchInputSendMilliseconds'] = [Math]::Round($timer.Elapsed.TotalMilliseconds,2)
-    if ($Mode -eq 'SearchOnly') {
+    if ($Mode -in 'SearchOnly','Final') {
         $result['SearchPixelProbe'] = 'BitBlt'
         Wait-Condition { [ClipPerf]::HasFrameFast($hwnd,$false) } 5000 'Visible empty search result' 1
     } else {
@@ -495,7 +528,7 @@ try {
     }
     $result['SearchObservedAt'] = [DateTimeOffset]::UtcNow.ToString('o')
     $result['SearchMilliseconds'] = [Math]::Round($timer.Elapsed.TotalMilliseconds,2)
-    if ($Mode -eq 'SearchOnly') {
+    if ($Mode -in 'SearchOnly','Final') {
         $from = [DateTimeOffset]::Parse($result.SearchSentAt)
         $observed = [DateTimeOffset]::Parse($result.SearchObservedAt)
         $dispatch = $null

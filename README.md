@@ -2,6 +2,10 @@
 
 ClipRust 是 Windows 本地纯文本剪贴板历史工具。它在运行期间监听复制事件，将历史保存在本机 SQLite，支持关键词搜索、收藏和置顶。默认深色、简洁单行列表。
 
+## 下载
+
+Windows x64 版：从 [GitHub Releases](https://github.com/yisqiu/ClipRust/releases) 下载 `ClipRust.exe`，可用同一版本的 `ClipRust.exe.sha256` 校验。覆盖升级前先通过托盘退出旧实例；配置和历史保存在下文的用户目录，位于 EXE 外。
+
 ## 使用
 
 - 在 Windows x64 运行 `ClipRust.exe`，默认按 `Ctrl+Shift+X` 唤出。保留了自定义快捷键的旧配置仍使用原来的组合键。
@@ -10,7 +14,7 @@ ClipRust 是 Windows 本地纯文本剪贴板历史工具。它在运行期间�
 - 单击条目正文，或用上下键选择后按 `Enter`，即可自动粘贴；关闭自动粘贴时只复制。系统拒绝回切或发送按键时，可以手动按 `Ctrl+V`。
 - `Ctrl+Shift+V` 将当前剪贴板中的文本去掉格式后粘贴到当前应用，无需打开历史。快捷键可在设置中修改。执行后剪贴板保留纯文本；没有文本时不处理。
 - `Ctrl+F` 聚焦搜索，`Ctrl+D` 收藏，`Ctrl+P` 置顶，`Delete` 删除，`Esc` 隐藏。
-- 悬停时正文使用整行宽度，长内容在浮层中换行，不改变列表行高。右键菜单包含复制、收藏、置顶记录、查看全文和删除。
+- 悬停时正文使用整行宽度，长内容在浮层中换行，最多显示 4,096 个字符，不改变列表行高。右键菜单包含复制、收藏、置顶记录、查看全文和删除。
 - 顶部右侧图钉固定窗口，切换应用或点击窗口外也保持显示；右侧 × 收起历史窗口并取消固定，剪贴板监听继续运行。
 - 顶部左侧是全部、收藏、置顶筛选，右侧齿轮打开设置；搜索框保留在底部。默认隐藏系统标题栏，可以在「显示标题栏」选项中切换。托盘可显示窗口、暂停或恢复监听、打开设置和退出。
 
@@ -22,6 +26,8 @@ ClipRust 是 Windows 本地纯文本剪贴板历史工具。它在运行期间�
 - 数据库：默认 `%LOCALAPPDATA%\ClipRust\clipboard.sqlite3`
 
 配置损坏时会备份原文件并启用默认配置。通过设置修改存储位置时会复制和校验数据库，保留原文件；若目标目录已有数据库，应用会提示并保留原配置。历史只存本机，无需账号，默认数据库为未加密的 SQLite 文件。请在复制不想留存的内容前暂停监听。应用会尊重来源程序发布的 Windows 剪贴板排除标记；没有标记的应用仍可能复制敏感文本。
+
+窗口隐藏后不进行定时重绘；隐藏满 30 秒时，Windows 会收到一次回收进程工作集的请求。工作集下降代表物理驻留页减少，SQLite 历史和进程私有提交内存保持其原有用途。
 
 ## 配置项
 
@@ -43,7 +49,7 @@ ClipRust 是 Windows 本地纯文本剪贴板历史工具。它在运行期间�
 | `show_title_bar` | `false` | 使用系统标题栏 |
 | `window` | 480 × 560 | 自动记录普通窗口的尺寸和坐标；宽 320–3840，高 300–2160，坐标可省略 |
 
-清理在启动时和之后每小时运行。收藏和置顶记录不受自动清理影响。剪贴板通知提供的是当时可读取的内容；源程序无间隔地持续覆盖时，某些中间值可能来不及读取。支持纯文本，图片和文件尚未纳入历史。
+首次界面构建后，清理在线程后台立即运行一次，之后每小时运行。收藏和置顶记录不受自动清理影响。剪贴板通知提供的是当时可读取的内容；源程序无间隔地持续覆盖时，某些中间值可能来不及读取。支持纯文本，图片和文件尚未纳入历史。
 
 ## 构建
 
@@ -55,4 +61,4 @@ cargo clippy --locked -- -D warnings
 cargo build --release --locked
 ```
 
-可执行文件位于 `target/release/cliprust.exe`。程序使用 DirectX 12 渲染，SQLite 随程序构建。文本光标分层定位参考 [WinShun TextCaret](https://github.com/LingCore/WinShun/blob/23241fdfa6e6943f3c851322af8585f1f64bf560/src/app/platform/TextCaret.cpp) 的实现思路。
+可执行文件位于 `target/release/cliprust.exe`。默认使用 OpenGL（glow）渲染，保留 Windows 无障碍访问；SQLite 随程序构建。需要 DX12 时可使用 `cargo build --release --locked --no-default-features --features renderer-wgpu,accesskit`。性能测量口径和实测见 [性能记录](docs/perf.md)。文本光标分层定位参考 [WinShun TextCaret](https://github.com/LingCore/WinShun/blob/23241fdfa6e6943f3c851322af8585f1f64bf560/src/app/platform/TextCaret.cpp) 的实现思路。

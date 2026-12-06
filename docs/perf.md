@@ -208,3 +208,28 @@ G1 代码已使用 eframe/wgpu 并限定 DX12；仓库没有记录选用它是�
 - 本地证据：`dist/perf-p7/100000` 的八份 `*-visible.json`、窗口和 Process Explorer 截图；`dist/perf-p7/alpha-{wgpu,glow}.png` 及 `alpha-results.json`；`dist/perf-p7-interaction/100000` 的真实交互结果。正式实例已恢复。
 
 默认 EXE（SHA-256 33f5600c1d2218f7f30a918799fb88dbcf1027a21269c0a37e30f06598b624c5）再次实测 OpenGL、Win+V 不抢焦点、前台变化隐藏和托盘显示通过。43 项常规测试、8 项隔离原生回归、OpenGL/DX12 Clippy 与默认 Release 通过。终端汇总截图：dist/perf-p7/test-output.png。
+
+## P8 / v0.2.0：隐藏工作集收缩与最终性能
+
+先在 10 万条隔离库运行一次带实验收缩的构建。隐藏第 27 秒工作集约 99.45 MiB，第 34 秒约 0.66 MiB，第 60 秒约 3.34 MiB；实际记录 1 次收缩，Win+V 到屏幕显示 45.89 ms。最终版保留：同一隐藏周期达到 30 秒只调用一次 `SetProcessWorkingSetSize`，提前唤出取消待执行定时器，唤出时不主动干预工作集。工作集下降代表驻留物理页减少，私有提交内存仍由进程保留。
+
+最终验收同用 P1 两份合成库的副本；二进制 SHA-256 `1c2b49ee33ce8d2d2bd22bef2753966f9799828ec4f553bdcc9d3ed3513ca361`。下面每档为一次端到端样本；启动仍以像素看到首帧为准。最终唤出和搜索用低开销 BitBlt 取样，P1 用逐像素读取，测量开销存在差别。搜索含 150 ms 防抖。
+
+| 指标 | 5,000 条 P1 | 5,000 条 v0.2.0 | 100,000 条 P1 | 100,000 条 v0.2.0 |
+|---|---:|---:|---:|---:|
+| 启动到首帧 (ms) | 743.34 | 689.52 | 989.29 | 696.57 |
+| 可见 Working Set (MiB) | 533.67 | 98.37 | 570.55 | 90.03 |
+| 可见 Private Bytes (MiB) | 521.27 | 73.25 | 561.63 | 74.25 |
+| 隐藏 60 秒 Working Set (MiB) | 533.45 | 3.25 | 570.40 | 3.28 |
+| 隐藏 60 秒 Private Bytes (MiB) | 521.15 | 73.48 | 561.50 | 74.08 |
+| 隐藏 60 秒 CPU 时间增量 (ms) | 58640.63 | 31.25 | 58937.50 | 31.25 |
+| Win+V 到屏幕显示 (ms) | 300.33 | 41.85 | 300.63 | 61.14 |
+| 搜索输入到屏幕显示 (ms) | 582.83 | 258.31 | 575.08 | 250.67 |
+
+两档最终版各执行一次收缩；隐藏第 27 → 34 秒的工作集分别为 98.85 → 0.65 MiB、90.07 → 0.66 MiB，Win+V 两档均低于 100 ms，验收通过。首次搜索提交到屏幕为 18.48 / 32.09 ms，分别对应 5 千 / 10 万条。EXE 6,612,480 字节（6.31 MiB），P1 EXE 10,279,424 字节（9.80 MiB）。
+
+全新窗口站验收：使用不存在的 APPDATA 和 LOCALAPPDATA 路径启动，生成默认配置与空 SQLite，成功初始化 UI，再捕获一条隔离剪贴板合成文本；重启后仍是同一条记录。非交互窗口站没有可用的 Shell 托盘和全局热键，实际桌面测试另已通过 Win+V，P7 通过了原生托盘显示。正式配置、剪贴板数据库目录不参与清空测试。
+
+- 43 项常规测试、8 项隔离原生回归、Clippy 和 Release 构建通过。
+- 本地证据：`dist/perf-p8/test-output.png`、`clean-start.txt`、`100000/trim-trial.json`，以及两档子目录下的 `final.json`、`final-hidden-process-explorer.png` 和 `final-search-window.png`。
+- 复测：`docs/perf-baseline.ps1 -Mode Final -Count 5000`（或 100000），指定独立 `-FixtureRoot` 和版本 EXE。终端记录是 CPU、cycles 与首帧的原始依据；Process Explorer 截图辅助验证隐藏内存。

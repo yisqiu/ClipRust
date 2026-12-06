@@ -27,6 +27,76 @@ static HAS_TITLE_BAR: AtomicBool = AtomicBool::new(false);
 const SUBCLASS_ID: usize = 0x4352;
 thread_local! { static DRAG: Cell<Option<Drag>> = const { Cell::new(None) }; }
 
+mod working_set {
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
+        UI::WindowsAndMessaging::{IsWindowVisible, KillTimer, SetTimer},
+    };
+
+    pub const TIMER: usize = 0x435257;
+    #[derive(Clone, Copy)]
+    enum State {
+        Shown,
+        Waiting(Instant),
+        Finished,
+    }
+    thread_local! { static STATE: Cell<State> = const { Cell::new(State::Shown) }; }
+
+    fn arm(hwnd: HWND, deadline: Instant) {
+        let ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_nanos()
+            .div_ceil(1_000_000);
+        if unsafe { SetTimer(hwnd, TIMER, ms.clamp(1, u128::from(u32::MAX)) as u32, None) } != 0 {
+            STATE.set(State::Waiting(deadline));
+        }
+    }
+
+    pub fn hidden(hwnd: HWND) {
+        if matches!(STATE.get(), State::Shown) {
+            arm(hwnd, Instant::now() + Duration::from_secs(30));
+        }
+    }
+
+    pub fn shown(hwnd: HWND) {
+        if matches!(STATE.replace(State::Shown), State::Waiting(_)) {
+            unsafe {
+                KillTimer(hwnd, TIMER);
+            }
+        }
+    }
+
+    pub fn elapsed(hwnd: HWND) {
+        let State::Waiting(deadline) = STATE.get() else {
+            return;
+        };
+        unsafe {
+            KillTimer(hwnd, TIMER);
+        }
+        if unsafe { IsWindowVisible(hwnd) } != 0 {
+            STATE.set(State::Shown);
+        } else if Instant::now() < deadline {
+            STATE.set(State::Shown);
+            arm(hwnd, deadline);
+        } else {
+            STATE.set(State::Finished);
+            let ok =
+                unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) }
+                    != 0;
+            if ok {
+                crate::diagnostics::event("working_set_trimmed");
+            } else {
+                tracing::warn!(error = %std::io::Error::last_os_error(), "working set trim failed");
+            }
+        }
+    }
+}
+
 const PAINT_TIMER: usize = 0x435250;
 thread_local! {
     static PAINT_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -100,6 +170,21 @@ unsafe extern "system" fn resize_proc(
     _: usize,
 ) -> LRESULT {
     match msg {
+        WM_TIMER if w == working_set::TIMER => {
+            working_set::elapsed(hwnd);
+            return 0;
+        }
+        WM_SHOWWINDOW if w != 0 => working_set::shown(hwnd),
+        WM_WINDOWPOSCHANGED
+            if l != 0
+                && unsafe {
+                    (*(l as *const WINDOWPOS)).flags
+                        & windows_sys::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW
+                        != 0
+                } =>
+        {
+            working_set::shown(hwnd)
+        }
         WM_TIMER if w == PAINT_TIMER => {
             if let Some(deadline) = PAINT_DEADLINE.get() {
                 clear_timer(hwnd);
@@ -115,6 +200,7 @@ unsafe extern "system" fn resize_proc(
             return 0;
         }
         WM_SHOWWINDOW if w == 0 => {
+            working_set::hidden(hwnd);
             clear_timer(hwnd);
             // Windows may suppress a normal invalidation on a hidden HWND.
             // Deliver one final event so eframe leaves its redraw Poll state.
@@ -123,6 +209,7 @@ unsafe extern "system" fn resize_proc(
         WM_WINDOWPOSCHANGED
             if l != 0 && unsafe { (*(l as *const WINDOWPOS)).flags & SWP_HIDEWINDOW != 0 } =>
         {
+            working_set::hidden(hwnd);
             clear_timer(hwnd);
             instance::post_ui_frame(hwnd);
         }
@@ -201,6 +288,7 @@ unsafe extern "system" fn resize_proc(
                 }
             }
             if msg == WM_NCDESTROY {
+                working_set::shown(hwnd);
                 clear_timer(hwnd);
                 unsafe {
                     RemoveWindowSubclass(hwnd, Some(resize_proc), SUBCLASS_ID);
