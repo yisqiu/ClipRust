@@ -105,6 +105,7 @@ impl Hotkeys {
                             if current[Action::Show as usize]
                                 .is_some_and(|(_, id)| id == msg.wParam as i32) =>
                         {
+                            crate::diagnostics::event("hotkey_show");
                             let _ = activations.send(paste::previous_window());
                             instance::summon_own_window();
                             ctx.request_repaint();
@@ -113,6 +114,7 @@ impl Hotkeys {
                             if let Some((key, id)) = current[Action::PlainPaste as usize]
                                 && id == msg.wParam as i32
                             {
+                                crate::diagnostics::event("hotkey_plain_paste");
                                 paste::paste_plain(key.key as u16);
                             }
                         }

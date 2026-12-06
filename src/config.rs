@@ -190,6 +190,9 @@ impl Store {
 
     pub fn initialize_log(&self) -> Result<()> {
         let dir = self.file.parent().expect("config has a parent");
+        if let Err(error) = crate::diagnostics::initialize(dir) {
+            eprintln!("Could not initialize lifecycle log: {error}");
+        }
         fs::create_dir_all(dir)?;
         let writer = tracing_appender::rolling::daily(dir, "cliprust.log");
         let filter = Targets::new()

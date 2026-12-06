@@ -15,6 +15,7 @@ ClipRust 是 Windows 本地纯文本剪贴板历史工具。它在运行期间�
 
 - 配置：`%APPDATA%\ClipRust\config.toml`
 - 日志：`%APPDATA%\ClipRust\cliprust.log.*`
+- 退出追踪：`%APPDATA%\ClipRust\lifecycle.log`，记录启动、窗口隐藏、快捷键和退出；不写入剪贴板内容。下次启动时会标记上次未正常结束。
 - 数据库：默认 `%LOCALAPPDATA%\ClipRust\clipboard.sqlite3`
 
 配置损坏时会备份原文件并启用默认配置。通过设置修改存储位置时会复制和校验数据库，保留原文件；若目标目录已有数据库，应用会提示并保留原配置。历史只存本机，无需账号，默认数据库为未加密的 SQLite 文件。请在复制不想留存的内容前暂停监听。应用会尊重来源程序发布的 Windows 剪贴板排除标记；没有标记的应用仍可能复制敏感文本。

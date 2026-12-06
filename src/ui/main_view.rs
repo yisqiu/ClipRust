@@ -188,6 +188,7 @@ impl MainView {
     fn handle_blur(&mut self, ctx: &Context) {
         let focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
         if self.was_focused && !focused && self.config.hide_on_blur && self.settings.is_none() {
+            crate::diagnostics::event("window_hidden_focus_lost");
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
         self.was_focused = focused;
@@ -463,7 +464,10 @@ impl MainView {
                 Command::Search => ctx.memory_mut(|mem| mem.request_focus(Id::new(SEARCH))),
                 Command::Previous => self.move_selection(false),
                 Command::Next => self.move_selection(true),
-                Command::Hide => ctx.send_viewport_cmd(ViewportCommand::Visible(false)),
+                Command::Hide => {
+                    crate::diagnostics::event("window_hidden_escape");
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                }
                 command => {
                     if let Some(id) = self.selected {
                         self.execute(
@@ -683,6 +687,7 @@ impl eframe::App for MainView {
     }
 
     fn on_exit(&mut self) {
+        crate::diagnostics::event("window_exit_callback");
         let mut running = self.running.lock().expect("config mutex poisoned");
         let mut latest = running.config.clone();
         if self.current_window == latest.window {

@@ -244,7 +244,10 @@ impl TrayWindow {
                             instance::summon_own_window();
                             Action::Settings
                         }
-                        EXIT => Action::Quit,
+                        EXIT => {
+                            crate::diagnostics::event("tray_exit_requested");
+                            Action::Quit
+                        }
                         _ => continue,
                     };
                     if send.send(command).is_err() {

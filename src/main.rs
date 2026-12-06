@@ -2,6 +2,7 @@
 
 mod config;
 pub mod db;
+mod diagnostics;
 mod hotkey;
 mod instance;
 mod monitor;
@@ -14,8 +15,13 @@ mod tray;
 mod ui;
 
 fn main() {
-    if let Err(error) = run() {
-        instance::show_error(&error.to_string());
+    match run() {
+        Ok(()) => diagnostics::finish("exit_normal"),
+        Err(error) => {
+            tracing::error!(%error, "application stopped with an error");
+            diagnostics::finish("exit_error");
+            instance::show_error(&error.to_string());
+        }
     }
 }
 
@@ -69,6 +75,7 @@ fn run() -> config::Result<()> {
                 .map_err(|error| std::io::Error::other(error.to_string()))?;
             let mut view = ui::MainView::new(store, config, monitor, database, target);
             view.attach_system(&cc.egui_ctx, cleanup)?;
+            diagnostics::event("ui_ready");
             Ok(Box::new(view))
         }),
     )?;
