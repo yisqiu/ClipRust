@@ -138,7 +138,7 @@
 | 可见静置 65 秒 UI 更新 | 6 | 1 |
 | 可见静置单秒更新峰值 | 6 | 1 |
 
-最终候选隐藏时 Working Set 531.39 MiB，Private Bytes 518.24 MiB；P1 对应为 570.49 MiB 和 561.59 MiB。可见静置峰值以无人操作样本为准；含桌面控件观察的样本单独保留。CPU 为 Windows 进程时间差，Cycles Delta 为 `QueryProcessCycleTime` 的差值，不表示 CPU 周期绝对为零。
+最终候选隐藏时 Working Set 531.39 MiB，Private Bytes 518.24 MiB；P1 对应为 570.40 MiB 和 561.50 MiB。可见静置峰值以无人操作样本为准；含桌面控件观察的样本单独保留。CPU 为 Windows 进程时间差，Cycles Delta 为 `QueryProcessCycleTime` 的差值，不表示 CPU 周期绝对为零。
 
 - Win+V：隐藏采样后成功唤出；鼠标外部点击与前台变化走消息或 WinEvent，移除 100 ms 轮询。前台目标随唤出保存；置顶状态下执行粘贴时仍重新核实目标。
 - 行相对时间按分钟缓存。测试覆盖时间戳变化、语言切换和超过一分钟。悬停查询限制 4,096 个 Unicode 字符，复制仍可取全文。
