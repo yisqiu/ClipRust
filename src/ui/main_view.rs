@@ -759,11 +759,7 @@ fn render_row(
             p.muted
         },
     );
-    let tail = if hovered {
-        104.0
-    } else {
-        (rect.width() * 0.29).clamp(67.0, 143.0)
-    };
+    let tail = if hovered { 104.0 } else { 84.0 };
     let content = Rect::from_min_max(
         pos2(rect.left() + 69.0, rect.top() + 1.0),
         pos2(
@@ -807,35 +803,31 @@ fn render_row(
                 pos2(rect.right() - 103.0 + slot as f32 * 24.0, rect.top() + 5.0),
                 vec2(23.0, 25.0),
             );
+            // Register hit targets without advancing the list layout.
             let b = ui
-                .put(
-                    area,
-                    Button::new(RichText::new(glyph).font(FontId::new(12.0, icons()))).frame(false),
-                )
+                .interact(area, Id::new(("clip-action", row.id, slot)), Sense::click())
                 .on_hover_text(hint);
+            if b.hovered() || b.has_focus() {
+                painter.rect_filled(area, 4, p.selected);
+            }
+            painter.text(
+                area.center(),
+                Align2::CENTER_CENTER,
+                glyph,
+                FontId::new(12.0, icons()),
+                p.ink,
+            );
             if b.clicked() {
                 action = Some(event);
             }
         }
     } else {
-        let meta = Rect::from_min_max(
-            pos2(rect.right() - tail, rect.top() + 1.0),
-            pos2(rect.right() - 8.0, rect.bottom() - 1.0),
-        );
-        let when = relative_time(row.last_used_at, language);
-        let text = if row.source_app.is_empty() {
-            when
-        } else {
-            format!("{} · {when}", row.source_app)
-        };
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(meta)
-                .layout(Layout::right_to_left(Align::Center)),
-            |ui| {
-                ui.add(Label::new(RichText::new(&text).size(11.0).color(p.muted)).truncate())
-                    .on_hover_text(&text);
-            },
+        painter.text(
+            pos2(rect.right() - 8.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            relative_time(row.last_used_at, language),
+            FontId::proportional(11.0),
+            p.muted,
         );
     }
     (state.clicked(), action)
@@ -960,6 +952,43 @@ mod tests {
         paste::tests::assert_clipboard(text);
     }
 
+    #[test]
+    fn hovering_a_row_does_not_move_the_next_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.capture("A fixed row", "WeChat.exe").unwrap();
+        let rows = db.search("", Filter::All).unwrap();
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut positions = Vec::new();
+        for pos in [pos2(120.0, 90.0), pos2(120.0, 20.0), pos2(120.0, 90.0)] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(480.0, 560.0))),
+                    events: vec![egui::Event::PointerMoved(pos)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        render_row(
+                            ui,
+                            &rows[0],
+                            0,
+                            false,
+                            &Palette::new(crate::config::Theme::Dark),
+                            Language::Chinese,
+                        );
+                        positions.push(ui.next_widget_position().y);
+                    });
+                },
+            );
+        }
+        assert!(
+            positions.windows(2).all(|pair| pair[0] == pair[1]),
+            "{positions:?}"
+        );
+    }
     fn click_row(pos: egui::Pos2) -> Option<RowAction> {
         let fixture = tempfile::tempdir().unwrap();
         let db = Database::open(fixture.path()).unwrap();

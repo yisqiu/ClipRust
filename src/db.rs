@@ -38,7 +38,6 @@ pub struct Database {
 pub struct Clip {
     pub id: i64,
     pub content: String,
-    pub source_app: String,
     pub char_count: i64,
     pub created_at: i64,
     pub last_used_at: i64,
@@ -140,7 +139,7 @@ impl Database {
             Filter::Pinned => " AND pinned=1",
         };
         let sql = format!(
-            "SELECT id,{projection},source_app,char_count,created_at,last_used_at,copy_count,favorite,pinned,pinned_at
+            "SELECT id,{projection},char_count,created_at,last_used_at,copy_count,favorite,pinned,pinned_at
              FROM clips WHERE (?1 IS NULL OR content LIKE ?1 ESCAPE '\\'){predicate}
              ORDER BY pinned DESC,last_used_at DESC,id DESC"
         );
@@ -150,14 +149,13 @@ impl Database {
             Ok(Clip {
                 id: row.get(0)?,
                 content: row.get(1)?,
-                source_app: row.get(2)?,
-                char_count: row.get(3)?,
-                created_at: row.get(4)?,
-                last_used_at: row.get(5)?,
-                copy_count: row.get(6)?,
-                favorite: row.get(7)?,
-                pinned: row.get(8)?,
-                pinned_at: row.get(9)?,
+                char_count: row.get(2)?,
+                created_at: row.get(3)?,
+                last_used_at: row.get(4)?,
+                copy_count: row.get(5)?,
+                favorite: row.get(6)?,
+                pinned: row.get(7)?,
+                pinned_at: row.get(8)?,
             })
         })?;
         Ok(clips.collect::<rusqlite::Result<_>>()?)
@@ -318,7 +316,14 @@ mod tests {
         assert_eq!(c.id, id);
         assert_eq!(c.content, "中文😀\r\n原文 ");
         assert_eq!(c.char_count, 8);
-        assert_eq!(c.source_app, "test.exe");
+        assert_eq!(
+            db.conn
+                .query_row("SELECT source_app FROM clips WHERE id=?1", [id], |row| {
+                    row.get::<_, String>(0)
+                })
+                .unwrap(),
+            "test.exe"
+        );
         assert_eq!(c.copy_count, 1);
         assert_eq!(c.created_at, c.last_used_at);
     }
