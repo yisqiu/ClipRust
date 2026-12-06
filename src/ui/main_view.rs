@@ -446,28 +446,6 @@ impl MainView {
 
     fn render(&mut self, ctx: &Context) {
         let p = Palette::new(self.config.theme);
-        TopBottomPanel::top("history-header")
-            .exact_height(43.0)
-            .frame(
-                Frame::new()
-                    .fill(p.surface)
-                    .inner_margin(egui::Margin::symmetric(14, 8))
-                    .stroke(Stroke::new(1.0_f32, p.border)),
-            )
-            .show(ctx, |ui| {
-                let title = if self.config.language == Language::Chinese {
-                    format!("共 {} 条", self.rows.len())
-                } else {
-                    format!("{} clips", self.rows.len())
-                };
-                let drag = ui.add_sized(
-                    [ui.available_width(), 22.0],
-                    Label::new(RichText::new(title).size(14.0).color(p.muted)).sense(Sense::drag()),
-                );
-                if drag.drag_started() {
-                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                }
-            });
         TopBottomPanel::bottom("history-footer")
             .frame(
                 Frame::new()
@@ -527,11 +505,12 @@ impl MainView {
                 }
             });
         CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(p.surface)
-                    .inner_margin(egui::Margin::symmetric(6, 4)),
-            )
+            .frame(Frame::new().fill(p.surface).inner_margin(egui::Margin {
+                left: 6,
+                right: 6,
+                top: 0,
+                bottom: 4,
+            }))
             .show(ctx, |ui| {
                 if self.rows.is_empty() {
                     ui.centered_and_justified(|ui| {
