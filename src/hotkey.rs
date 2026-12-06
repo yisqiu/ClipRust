@@ -59,7 +59,13 @@ impl Shortcut {
     }
 }
 
-type Change = (Option<Shortcut>, SyncSender<io::Result<()>>);
+#[derive(Clone, Copy)]
+pub enum Action {
+    Show = 0,
+    PlainPaste = 1,
+}
+
+type Change = (Action, Option<Shortcut>, SyncSender<io::Result<()>>);
 
 pub struct Hotkeys {
     tid: u32,
@@ -82,24 +88,38 @@ impl Hotkeys {
                 if ready.send(unsafe { GetCurrentThreadId() }).is_err() {
                     return;
                 }
-                let mut current: Option<(Shortcut, i32)> = None;
+                let mut current: [Option<(Shortcut, i32)>; 2] = [None; 2];
                 while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
                     match msg.message {
                         CHANGE => {
-                            if let Ok((want, reply)) = command_rx.try_recv() {
-                                let result = replace(&mut current, want);
+                            if let Ok((action, want, reply)) = command_rx.try_recv() {
+                                let result = replace(
+                                    &mut current[action as usize],
+                                    want,
+                                    1 + 2 * action as i32,
+                                );
                                 let _ = reply.send(result);
                             }
                         }
-                        WM_HOTKEY if current.is_some_and(|(_, id)| id == msg.wParam as i32) => {
+                        WM_HOTKEY
+                            if current[Action::Show as usize]
+                                .is_some_and(|(_, id)| id == msg.wParam as i32) =>
+                        {
                             let _ = activations.send(paste::previous_window());
                             instance::summon_own_window();
                             ctx.request_repaint();
                         }
+                        WM_HOTKEY => {
+                            if let Some((key, id)) = current[Action::PlainPaste as usize]
+                                && id == msg.wParam as i32
+                            {
+                                paste::paste_plain(key.key as u16);
+                            }
+                        }
                         _ => {}
                     }
                 }
-                if let Some((_, id)) = current {
+                for (_, id) in current.into_iter().flatten() {
                     unsafe {
                         UnregisterHotKey(null_mut(), id);
                     }
@@ -113,10 +133,10 @@ impl Hotkeys {
             thread: Some(thread),
         })
     }
-    pub fn configure(&self, shortcut: Option<Shortcut>) -> io::Result<()> {
+    pub fn configure(&self, action: Action, shortcut: Option<Shortcut>) -> io::Result<()> {
         let (reply, response) = mpsc::sync_channel(1);
         self.commands
-            .send((shortcut, reply))
+            .send((action, shortcut, reply))
             .map_err(io::Error::other)?;
         if unsafe { PostThreadMessageW(self.tid, CHANGE, 0, 0) } == 0 {
             return Err(io::Error::last_os_error());
@@ -138,16 +158,20 @@ impl Drop for Hotkeys {
     }
 }
 
-fn replace(current: &mut Option<(Shortcut, i32)>, wanted: Option<Shortcut>) -> io::Result<()> {
+fn replace(
+    current: &mut Option<(Shortcut, i32)>,
+    wanted: Option<Shortcut>,
+    first_id: i32,
+) -> io::Result<()> {
     if current.map(|(key, _)| key) == wanted {
         return Ok(());
     }
     let old = *current;
     let next = if let Some(key) = wanted {
-        let id = if old.is_some_and(|(_, id)| id == 1) {
-            2
+        let id = if old.is_some_and(|(_, id)| id == first_id) {
+            first_id + 1
         } else {
-            1
+            first_id
         };
         if unsafe { RegisterHotKey(null_mut(), id, key.modifiers | MOD_NOREPEAT, key.key) } == 0 {
             return Err(io::Error::last_os_error());

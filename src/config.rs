@@ -22,6 +22,7 @@ pub struct Config {
     pub autostart: bool,
     pub auto_paste: bool,
     pub hotkey: String,
+    pub plain_paste_hotkey: String,
     pub theme: Theme,
     pub language: Language,
     pub hide_on_blur: bool,
@@ -78,6 +79,7 @@ impl Config {
             autostart: false,
             auto_paste: true,
             hotkey: "Ctrl+Shift+X".into(),
+            plain_paste_hotkey: "Ctrl+Shift+V".into(),
             theme: Theme::Dark,
             language: Language::Chinese,
             hide_on_blur: true,
@@ -124,6 +126,10 @@ impl Config {
         if crate::hotkey::Shortcut::parse(&self.hotkey).is_none() {
             self.hotkey = "Ctrl+Shift+X".into();
             warnings.push("hotkey was invalid; restored Ctrl+Shift+X".into());
+        }
+        if crate::hotkey::Shortcut::parse(&self.plain_paste_hotkey).is_none() {
+            self.plain_paste_hotkey = "Ctrl+Shift+V".into();
+            warnings.push("plain_paste_hotkey was invalid; restored Ctrl+Shift+V".into());
         }
         let original = self.window;
         self.window.width = if original.width.is_finite() {
@@ -319,6 +325,7 @@ mod tests {
             (30, 5000, 1024)
         );
         assert_eq!(cfg.hotkey, "Ctrl+Shift+X");
+        assert_eq!(cfg.plain_paste_hotkey, "Ctrl+Shift+V");
         assert_eq!(
             (cfg.theme, cfg.language, cfg.window),
             (Theme::Dark, Language::Chinese, Window::default())

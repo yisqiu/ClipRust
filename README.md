@@ -7,6 +7,7 @@ ClipRust 是 Windows 本地纯文本剪贴板历史工具。它在运行期间�
 - 在 Windows x64 运行 `ClipRust.exe`，默认按 `Ctrl+Shift+X` 唤出。保留了自定义快捷键的旧配置仍使用原来的组合键。
 - 窗口优先显示在文本插入光标下方；取不到可信的光标坐标时，从鼠标指针位置打开。靠近边缘时留在所在显示器的工作区内。
 - 单击条目正文，或用上下键选择后按 `Enter`，即可自动粘贴；关闭自动粘贴时只复制。系统拒绝回切或发送按键时，可以手动按 `Ctrl+V`。
+- `Ctrl+Shift+V` 将当前剪贴板中的文本去掉格式后粘贴到当前应用，无需打开历史。快捷键可在设置中修改。执行后剪贴板保留纯文本；没有文本时不处理。
 - `Ctrl+F` 聚焦搜索，`Ctrl+D` 收藏，`Ctrl+P` 置顶，`Delete` 删除，`Esc` 隐藏。
 - 底部齿轮打开设置。默认隐藏系统标题栏，可以在「显示标题栏」选项中切换。托盘可显示窗口、暂停或恢复监听、打开设置和退出。
 
@@ -31,6 +32,7 @@ ClipRust 是 Windows 本地纯文本剪贴板历史工具。它在运行期间�
 | `autostart` | `false` | 开机登录后运行；在设置页保存以更新 Windows 自启项 |
 | `auto_paste` | `true` | 选择后自动粘贴 |
 | `hotkey` | `Ctrl+Shift+X` | 允许 Alt、Ctrl、Shift、Win 组合修饰键，搭配 A–Z、0–9 或 F1–F24；实际注册受系统和其他程序占用限制 |
+| `plain_paste_hotkey` | `Ctrl+Shift+V` | 全局纯文本粘贴快捷键，可在设置中重新录制 |
 | `theme` | `dark` | `dark` / `light` |
 | `language` | `zh-CN` | `zh-CN` / `en` |
 | `hide_on_blur` | `true` | 主窗口失焦时隐藏 |

@@ -4,7 +4,7 @@ use crate::tray::{Action as TrayAction, Tray};
 use crate::{
     config::{Config, Language, Store, Window},
     db::{CleanupWorker, Clip, Database, Filter},
-    hotkey::{Hotkeys, Shortcut},
+    hotkey::{Action as HotkeyAction, Hotkeys, Shortcut},
     monitor::Monitor,
     paste, system_settings,
     theme::{self, ACCENT, Palette, icons},
@@ -52,6 +52,7 @@ pub struct MainView {
     cleanup: Option<CleanupWorker>,
     hotkeys: Option<Hotkeys>,
     shortcut: Option<Shortcut>,
+    plain_shortcut: Option<Shortcut>,
     settings: Option<Draft>,
     tray: Option<Tray>,
     was_focused: bool,
@@ -88,6 +89,7 @@ impl MainView {
             cleanup: None,
             hotkeys: None,
             shortcut: None,
+            plain_shortcut: None,
             settings: None,
             tray: None,
             was_focused: false,
@@ -115,7 +117,7 @@ impl MainView {
         self.cleanup = Some(cleanup);
         let hotkeys = Hotkeys::start(ctx.clone())?;
         let requested = Shortcut::parse(&self.config.hotkey);
-        match hotkeys.configure(requested) {
+        match hotkeys.configure(HotkeyAction::Show, requested) {
             Ok(()) => self.shortcut = requested,
             Err(error) => {
                 tracing::warn!(%error, "startup hotkey unavailable");
@@ -123,6 +125,20 @@ impl MainView {
                     self.tr(
                         "唤出快捷键被占用，请在设置中更换",
                         "Show shortcut unavailable; change it in Settings",
+                    )
+                    .into(),
+                );
+            }
+        }
+        let plain = Shortcut::parse(&self.config.plain_paste_hotkey);
+        match hotkeys.configure(HotkeyAction::PlainPaste, plain) {
+            Ok(()) => self.plain_shortcut = plain,
+            Err(error) => {
+                tracing::warn!(%error, "startup plain-paste shortcut unavailable");
+                self.status = Some(
+                    self.tr(
+                        "纯文本粘贴快捷键被占用，请在设置中更换",
+                        "Plain-text paste shortcut unavailable; change it in Settings",
                     )
                     .into(),
                 );
@@ -217,29 +233,32 @@ impl MainView {
         let old = self.config.clone();
         let storage_changed = old.storage_dir != next.storage_dir;
         next.window = self.current_window;
-        let previous_shortcut = self.shortcut;
-        let shortcut_changed = Shortcut::parse(&old.hotkey) != Shortcut::parse(&next.hotkey);
-        if shortcut_changed {
-            let requested = Shortcut::parse(&next.hotkey);
-            let Some(hotkeys) = &self.hotkeys else {
-                return Err(self
-                    .tr("快捷键服务尚未就绪", "Shortcut service is unavailable")
-                    .to_owned());
-            };
-            hotkeys.configure(requested).map_err(|error| {
-                format!(
-                    "{}: {error}",
+        let previous_shortcuts = [self.shortcut, self.plain_shortcut];
+        for (action, old_binding, binding) in [
+            (HotkeyAction::Show, &old.hotkey, &next.hotkey),
+            (
+                HotkeyAction::PlainPaste,
+                &old.plain_paste_hotkey,
+                &next.plain_paste_hotkey,
+            ),
+        ] {
+            let requested = Shortcut::parse(binding);
+            if Shortcut::parse(old_binding) != requested
+                && let Err(error) = self.set_shortcut(action, requested)
+            {
+                self.restore_shortcuts(previous_shortcuts);
+                return Err(format!(
+                    "{}: {binding}: {error}",
                     self.tr(
                         "快捷键不可用，请选择其他组合",
                         "Shortcut unavailable. Choose a different combination"
                     )
-                )
-            })?;
-            self.shortcut = requested;
+                ));
+            }
         }
         let autostart_changed = old.autostart != next.autostart;
         if autostart_changed && let Err(error) = system_settings::set_autostart(next.autostart) {
-            self.restore_shortcut(previous_shortcut);
+            self.restore_shortcuts(previous_shortcuts);
             return Err(format!(
                 "{}: {error}",
                 self.tr("开机自启更新失败", "Unable to update launch at sign-in")
@@ -252,7 +271,7 @@ impl MainView {
         self.cleanup = None;
         if let Err(error) = running.store.save(next.clone()) {
             drop(running);
-            self.restore_shortcut(previous_shortcut);
+            self.restore_shortcuts(previous_shortcuts);
             if autostart_changed
                 && let Err(rollback) = system_settings::set_autostart(old.autostart)
             {
@@ -315,13 +334,32 @@ impl MainView {
         Ok(())
     }
 
-    fn restore_shortcut(&mut self, previous: Option<Shortcut>) {
-        if self.shortcut != previous
-            && let Some(keys) = &self.hotkeys
-        {
-            match keys.configure(previous) {
-                Ok(()) => self.shortcut = previous,
-                Err(error) => tracing::error!(%error,"could not restore previous global shortcut"),
+    fn set_shortcut(
+        &mut self,
+        action: HotkeyAction,
+        next: Option<Shortcut>,
+    ) -> std::io::Result<()> {
+        let keys = self
+            .hotkeys
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("Shortcut service unavailable"))?;
+        keys.configure(action, next)?;
+        match action {
+            HotkeyAction::Show => self.shortcut = next,
+            HotkeyAction::PlainPaste => self.plain_shortcut = next,
+        }
+        Ok(())
+    }
+
+    fn restore_shortcuts(&mut self, previous: [Option<Shortcut>; 2]) {
+        for (action, current, old) in [
+            (HotkeyAction::Show, self.shortcut, previous[0]),
+            (HotkeyAction::PlainPaste, self.plain_shortcut, previous[1]),
+        ] {
+            if current != old
+                && let Err(error) = self.set_shortcut(action, old)
+            {
+                tracing::error!(%error, "could not restore global shortcut");
             }
         }
     }

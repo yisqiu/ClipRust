@@ -328,7 +328,7 @@ fn history_opt_out(format: u32) -> bool {
     unsafe { memory.address.cast::<u32>().read_unaligned() == 0 }
 }
 
-fn read_text(max_bytes: usize) -> Option<String> {
+pub(crate) fn read_text(max_bytes: usize) -> Option<String> {
     let memory = ClipboardMemory::lock(UNICODE_TEXT)?;
     let len = (memory.bytes / 2).min(max_bytes + 1);
     let units = unsafe { slice::from_raw_parts(memory.address.cast::<u16>(), len) };

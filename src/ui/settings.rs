@@ -14,7 +14,7 @@ pub struct Draft {
     pub config: Config,
     pub path: String,
     numbers: [String; 3],
-    recording: bool,
+    recording: Option<bool>, // true selects the plain-paste binding
     pub error: Option<String>,
 }
 
@@ -37,7 +37,7 @@ impl Draft {
             config,
             path,
             numbers,
-            recording: false,
+            recording: None,
             error: None,
         }
     }
@@ -45,8 +45,10 @@ impl Draft {
         let mut cfg = self.config.clone();
         cfg.storage_dir = PathBuf::from(self.path.trim());
         if !cfg.storage_dir.is_absolute()
-            || self.recording
+            || self.recording.is_some()
             || Shortcut::parse(&cfg.hotkey).is_none()
+            || Shortcut::parse(&cfg.plain_paste_hotkey).is_none()
+            || Shortcut::parse(&cfg.hotkey) == Shortcut::parse(&cfg.plain_paste_hotkey)
         {
             return None;
         }
@@ -60,10 +62,10 @@ impl Draft {
         let zh = language == Language::Chinese;
         let tr = |zh_text, en| if zh { zh_text } else { en };
         let mut action = None;
-        if self.recording {
+        if let Some(plain) = self.recording {
             ctx.input_mut(|input| {
                 if input.consume_key(egui::Modifiers::NONE, Key::Escape) {
-                    self.recording = false;
+                    self.recording = None;
                     return;
                 }
 
@@ -99,9 +101,13 @@ impl Draft {
                     parts.push(key.name());
                     let candidate = parts.join("+");
                     if Shortcut::parse(&candidate).is_some() {
-                        self.config.hotkey = candidate;
+                        if plain {
+                            self.config.plain_paste_hotkey = candidate;
+                        } else {
+                            self.config.hotkey = candidate;
+                        }
                         input.events.remove(index);
-                        self.recording = false;
+                        self.recording = None;
                     }
                 }
             });
@@ -237,17 +243,40 @@ impl Draft {
                                     &mut self.config.hide_on_blur,
                                     zh,
                                 );
-                                ui.label(tr("唤出快捷键", "Show shortcut"));
-                                let text = if self.recording {
-                                    tr("按组合键…", "Press a shortcut…")
-                                } else {
-                                    &*self.config.hotkey
-                                };
-                                if ui.button(text).clicked() {
-                                    self.recording = !self.recording;
-                                    self.error = None;
+                                for (plain, label, binding) in [
+                                    (
+                                        false,
+                                        tr("唤出快捷键", "Show shortcut"),
+                                        &self.config.hotkey,
+                                    ),
+                                    (
+                                        true,
+                                        tr("纯文本粘贴快捷键", "Paste as plain text"),
+                                        &self.config.plain_paste_hotkey,
+                                    ),
+                                ] {
+                                    ui.label(label);
+                                    let text = if self.recording == Some(plain) {
+                                        tr("按组合键…", "Press a shortcut…")
+                                    } else {
+                                        binding
+                                    };
+                                    if ui.button(text).clicked() {
+                                        self.recording = if self.recording == Some(plain) {
+                                            None
+                                        } else {
+                                            Some(plain)
+                                        };
+                                        self.error = None;
+                                    }
+                                    ui.end_row();
                                 }
-                                ui.end_row();
+                                if Shortcut::parse(&self.config.hotkey)
+                                    == Shortcut::parse(&self.config.plain_paste_hotkey)
+                                {
+                                    ui.label(tr("两个快捷键不能相同", "Choose distinct shortcuts"));
+                                    ui.end_row();
+                                }
                             });
                         ui.separator();
                         ui.strong(tr("外观", "Appearance"));

@@ -13,12 +13,13 @@ use windows_sys::Win32::{
     Foundation::GlobalFree,
     Foundation::{HANDLE, HWND},
     System::{
-        DataExchange::{EmptyClipboard, SetClipboardData},
+        DataExchange::{EmptyClipboard, GetClipboardSequenceNumber, SetClipboardData},
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
     },
     UI::{
         Input::KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_CONTROL,
+            GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+            SendInput, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
         },
         WindowsAndMessaging::*,
     },
@@ -46,6 +47,10 @@ pub fn previous_window() -> Option<Target> {
 }
 
 pub fn copy(text: &str) -> io::Result<()> {
+    write_plain(text, None)
+}
+
+fn write_plain(text: &str, sequence: Option<u32>) -> io::Result<()> {
     // A real owner HWND is required for EmptyClipboard + SetClipboardData.
     let owner = unsafe {
         CreateWindowExW(
@@ -66,20 +71,23 @@ pub fn copy(text: &str) -> io::Result<()> {
     if owner.is_null() {
         return Err(io::Error::last_os_error());
     }
-    let result = copy_to(owner, text);
+    let result = copy_to(owner, text, sequence);
     unsafe {
         DestroyWindow(owner);
     }
     result
 }
 
-fn copy_to(owner: HWND, text: &str) -> io::Result<()> {
+fn copy_to(owner: HWND, text: &str, sequence: Option<u32>) -> io::Result<()> {
     let format = register_format(OWN_WRITE_FORMAT)?;
     let text = wide(text);
     let mut marker = Transfer::new(&1_u32.to_le_bytes())?;
     let mut unicode =
         Transfer::new(unsafe { std::slice::from_raw_parts(text.as_ptr().cast(), text.len() * 2) })?;
     let _clipboard = Clipboard::open(owner)?;
+    if sequence.is_some_and(|n| unsafe { GetClipboardSequenceNumber() } != n) {
+        return Err(io::Error::other("Clipboard changed before plain paste"));
+    }
     if unsafe { EmptyClipboard() } == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -122,6 +130,54 @@ impl Drop for Transfer {
     }
 }
 
+/// Convert the current clipboard to text without changing the foreground window.
+pub fn paste_plain(trigger: u16) {
+    let target = unsafe { GetForegroundWindow() };
+    if target.is_null() {
+        return;
+    }
+    // Do not inject Ctrl+V while the user's original Shift/Alt/Win is down.
+    let held = || {
+        [
+            VK_CONTROL,
+            VK_SHIFT,
+            VK_MENU,
+            VK_LWIN,
+            VK_RWIN,
+            trigger,
+            b'V' as u16,
+        ]
+        .into_iter()
+        .any(|key| unsafe { GetAsyncKeyState(i32::from(key)) } < 0)
+    };
+    for _ in 0..100 {
+        if !held() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if held() || unsafe { GetForegroundWindow() } != target {
+        return;
+    }
+    let text = {
+        let Ok(_clipboard) = Clipboard::open(null_mut()) else {
+            return;
+        };
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        (crate::monitor::read_text(10 * 1024 * 1024), sequence)
+    };
+    let (Some(text), sequence) = text else { return };
+    if text.is_empty() || unsafe { GetForegroundWindow() } != target {
+        return;
+    }
+    if let Err(error) = write_plain(&text, Some(sequence)) {
+        tracing::debug!(%error, "plain paste clipboard conversion skipped");
+        return;
+    }
+    if unsafe { GetForegroundWindow() } == target {
+        send_ctrl_v();
+    }
+}
 pub fn paste_to(target: Option<Target>) -> bool {
     let Some(target) = target else { return false };
     let original_pid = target.pid;
@@ -163,6 +219,16 @@ pub fn paste_to(target: Option<Target>) -> bool {
         }
         return false;
     }
+    if send_ctrl_v() {
+        return true;
+    }
+    unsafe {
+        ShowWindow(ours, SW_SHOW);
+    }
+    false
+}
+
+fn send_ctrl_v() -> bool {
     let keys = [
         key(VK_CONTROL, 0),
         key(b'V' as u16, 0),
@@ -179,9 +245,6 @@ pub fn paste_to(target: Option<Target>) -> bool {
                     size_of::<INPUT>() as i32,
                 );
             }
-        }
-        unsafe {
-            ShowWindow(ours, SW_SHOW);
         }
         return false;
     }
@@ -219,6 +282,27 @@ pub(crate) mod tests {
         assert_clipboard(expected);
     }
 
+    #[test]
+    #[ignore = "requires the isolated clipboard fixture"]
+    fn rich_clipboard_converts_to_plain_unicode_without_rtf() {
+        assert_eq!(std::env::var("CLIPRUST_ISOLATED_TEST").as_deref(), Ok("1"));
+        let expected = "Bold 中文 😀\r\nSecond line";
+        copy(expected).unwrap();
+        let rtf = register_format("Rich Text Format").unwrap();
+        let sequence = {
+            let _clipboard = Clipboard::open(null_mut()).unwrap();
+            Transfer::new(b"{\\rtf1\\ansi \\b Bold\\b0}\0")
+                .unwrap()
+                .publish(rtf)
+                .unwrap();
+            assert_ne!(unsafe { IsClipboardFormatAvailable(rtf) }, 0);
+            assert_eq!(crate::monitor::read_text(1024).as_deref(), Some(expected));
+            unsafe { GetClipboardSequenceNumber() }
+        };
+        write_plain(expected, Some(sequence)).unwrap();
+        assert_clipboard(expected);
+        assert_eq!(unsafe { IsClipboardFormatAvailable(rtf) }, 0);
+    }
     pub fn assert_clipboard(expected: &str) {
         let result = Clipboard::open(null_mut()).unwrap();
         let marker = register_format(OWN_WRITE_FORMAT).unwrap();
