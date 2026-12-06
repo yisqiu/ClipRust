@@ -1154,7 +1154,7 @@ impl eframe::App for MainView {
         }
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, #[cfg(feature = "renderer-glow")] _gl: Option<&eframe::glow::Context>) {
         crate::diagnostics::event("window_exit_callback");
         let mut running = self.running.lock().expect("config mutex poisoned");
         let mut latest = running.config.clone();

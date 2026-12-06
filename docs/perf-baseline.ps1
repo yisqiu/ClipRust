@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateSet('Seed','Check','Measure','Search','SearchOnly','Idle','Visible')][string]$Mode = 'Seed',
+    [ValidateSet('Seed','Check','Measure','Search','SearchOnly','Idle','Visible','Interaction')][string]$Mode = 'Seed',
     [ValidateSet(5000,100000)][int]$Count = 5000,
     [string]$FixtureRoot = (Join-Path (Split-Path $PSScriptRoot) 'dist\perf-fixtures'),
     [string]$Executable = (Join-Path (Split-Path $PSScriptRoot) 'dist\ClipRust-v0.1.10.exe'),
@@ -162,6 +162,91 @@ public static class ClipPerf {
     }
     [DllImport("kernel32",SetLastError=true)]
     public static extern bool QueryProcessCycleTime(IntPtr process,out ulong cycles);
+    [DllImport("user32.dll",EntryPoint="GetWindowLongPtrW")]
+    static extern IntPtr GetWindowLongPtr(IntPtr window,int index);
+    [DllImport("user32")] static extern IntPtr GetAncestor(IntPtr window,uint flags);
+    [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32",CharSet=CharSet.Unicode)] static extern IntPtr FindWindowW(string cls,string title);
+    [StructLayout(LayoutKind.Sequential)]
+    struct TrayId { public uint size; public IntPtr window; public uint id; public Guid guid; }
+    [DllImport("shell32")] static extern int Shell_NotifyIconGetRect(ref TrayId id,out Rect rect);
+    public static int TrayStatus(uint pid) {
+        var window=FindWindowW("ClipRust.TrayMessageWindow",null);
+        uint owner;
+        if(window==IntPtr.Zero || GetWindowThreadProcessId(window,out owner)==0 || owner!=pid)return -1;
+        var id=new TrayId{size=(uint)Marshal.SizeOf(typeof(TrayId)),window=window,id=1};
+        Rect rect;return Shell_NotifyIconGetRect(ref id,out rect);
+    }
+    [DllImport("user32",CharSet=CharSet.Unicode)] static extern IntPtr FindWindowExW(IntPtr parent,IntPtr after,string cls,string title);
+    [DllImport("user32")] static extern bool PostMessageW(IntPtr h,uint msg,IntPtr w,IntPtr l);
+    [DllImport("user32")] static extern IntPtr SendMessageW(IntPtr h,uint msg,IntPtr w,IntPtr l);
+    [DllImport("user32")] static extern int GetMenuItemCount(IntPtr menu);
+    [DllImport("user32")] static extern bool GetMenuItemRect(IntPtr window,IntPtr menu,uint item,out Rect rect);
+    [DllImport("user32",CharSet=CharSet.Unicode)] static extern int GetMenuStringW(IntPtr menu,uint item,StringBuilder text,int max,uint flags);
+    public static bool SelectTrayShow(uint pid) {
+        var tray=FindWindowW("ClipRust.TrayMessageWindow",null);
+        uint owner;
+        if(tray==IntPtr.Zero || GetWindowThreadProcessId(tray,out owner)==0 || owner!=pid)return false;
+        if(!PostMessageW(tray,0x801f,IntPtr.Zero,new IntPtr(0x007b)))return false;
+        var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            for(int n=0;n<18;n++) {
+                var popup=IntPtr.Zero;
+                while((popup=FindWindowExW(IntPtr.Zero,popup,"#32768",null))!=IntPtr.Zero) {
+                    if(GetWindowThreadProcessId(popup,out owner)==0 || owner!=pid)continue;
+                    var menu=SendMessageW(popup,0x01e1,IntPtr.Zero,IntPtr.Zero);
+                    if(menu==IntPtr.Zero)continue;
+                    int count=GetMenuItemCount(menu);
+                    for(uint index=0;index<count;index++) {
+                        var text=new StringBuilder(80);
+                        if(GetMenuStringW(menu,index,text,text.Capacity,0x0400)==0)continue;
+                        var title=text.ToString();
+                        if(title!="\u663e\u793a" && title!="Show")continue;
+                        Rect range;if(!GetMenuItemRect(IntPtr.Zero,menu,index,out range))continue;
+                        var point=new Point{X=(range.Left+range.Right)/2,Y=(range.Top+range.Bottom)/2};
+                        if(WindowFromPoint(point)!=popup || !SetCursorPos(point.X,point.Y))continue;
+                        mouse_event(2,0,0,0,UIntPtr.Zero);
+                        System.Threading.Thread.Sleep(40);
+                        mouse_event(4,0,0,0,UIntPtr.Zero);
+                        return true;
+                    }
+                }
+                System.Threading.Thread.Sleep(40);
+            }
+            return false;
+        } finally { if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old); }
+    }
+    public static string ExtendedStyle(IntPtr h) {
+        return "0x"+GetWindowLongPtr(h,-20).ToInt64().ToString("X");
+    }
+    public static string[] EdgeColors(IntPtr h) {
+        var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            Rect r;if(!GetWindowRect(h,out r))return new string[0];
+            var dc=GetDC(IntPtr.Zero);if(dc==IntPtr.Zero)return new string[0];
+            try {
+                var colors=new string[5];
+                for(int i=0;i<colors.Length;i++) {
+                    uint bgr=GetPixel(dc,r.Left+i,(r.Top+r.Bottom)/2);
+                    colors[i]="#"+(bgr&0xff).ToString("X2")+((bgr>>8)&0xff).ToString("X2")+((bgr>>16)&0xff).ToString("X2");
+                }
+                return colors;
+            } finally { ReleaseDC(IntPtr.Zero,dc); }
+        } finally { if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old); }
+    }
+    public static bool FocusFixture(IntPtr h) {
+        var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            Rect r;if(!GetWindowRect(h,out r))return false;
+            var p=new Point{X=(r.Left+r.Right)/2,Y=(r.Top+r.Bottom)/2};
+            var child=WindowFromPoint(p);
+            if((child!=h && GetAncestor(child,2)!=h) || !SetCursorPos(p.X,p.Y))return false;
+            mouse_event(2,0,0,0,UIntPtr.Zero);
+            System.Threading.Thread.Sleep(50);
+            mouse_event(4,0,0,0,UIntPtr.Zero);
+            return true;
+        } finally { if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old); }
+    }
     public static bool CloseClick(IntPtr h) {
         var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
         try {
@@ -237,8 +322,10 @@ $result = [ordered]@{
     SHA256 = (Get-FileHash -LiteralPath $si.FileName).Hash
     HiddenTargetSeconds = $HiddenSeconds
 }
-$out = Join-Path $case $(if ($Mode -eq 'SearchOnly') { 'search-only.json' } elseif ($Mode -eq 'Idle') { 'idle.json' } elseif ($Mode -eq 'Visible') { 'visible.json' } else { 'measurement.json' })
+$out = Join-Path $case $(if ($Mode -eq 'SearchOnly') { 'search-only.json' } elseif ($Mode -eq 'Idle') { 'idle.json' } elseif ($Mode -eq 'Visible') { 'visible.json' } elseif ($Mode -eq 'Interaction') { 'interaction.json' } else { 'measurement.json' })
 $fixture = $null
+$owner = $null
+$other = $null
 if ($Mode -eq 'Search') {
     if (!(Test-Path -LiteralPath $out)) { throw 'Measure must record all non-search data first.' }
     $old = Get-Content -LiteralPath $out -Raw | ConvertFrom-Json -AsHashtable
@@ -250,6 +337,7 @@ if ($Mode -eq 'Search') {
     $result.Remove('Error')
 }
 try {
+    $foregroundBefore = [ClipPerf]::GetForegroundWindow()
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $fixture = [Diagnostics.Process]::Start($si)
     if ($Mode -eq 'Search') {
@@ -270,6 +358,51 @@ try {
         })
         $result['WorkingSetMedianBytes'] = ($result.Samples.WorkingSetBytes | Sort-Object)[3]
         $result['PrivateMedianBytes'] = ($result.Samples.PrivateBytes | Sort-Object)[3]
+        $result['ExtendedStyle'] = [ClipPerf]::ExtendedStyle($hwnd)
+        $result['VisibleEdgePixels'] = [ClipPerf]::EdgeColors($hwnd)
+        $result['TrayRegistrationStatus'] = [ClipPerf]::TrayStatus($fixture.Id)
+        $result['ForegroundUnchanged'] = [ClipPerf]::GetForegroundWindow() -eq $foregroundBefore
+        $result['Success'] = $true
+        return
+    }
+    if ($Mode -eq 'Interaction') {
+        Add-Type -AssemblyName System.Windows.Forms
+        $owner = [Windows.Forms.Form]::new()
+        $other = [Windows.Forms.Form]::new()
+        $owner.Text = 'ClipRust P7 Synthetic Owner'
+        $other.Text = 'ClipRust P7 Synthetic Foreground Switch'
+        foreach ($form in $owner,$other) {
+            $form.StartPosition = 'Manual'
+            $form.Size = [Drawing.Size]::new(330,170)
+            $field = [Windows.Forms.TextBox]::new()
+            $field.Text = 'Synthetic test only'
+            $field.Dock = 'Fill'
+            $form.Controls.Add($field)
+        }
+        $owner.Location = [Drawing.Point]::new(65,90)
+        $other.Location = [Drawing.Point]::new(440,90)
+        $owner.Show()
+        $other.Show()
+        [Windows.Forms.Application]::DoEvents()
+        if (![ClipPerf]::CloseClick($hwnd)) { throw 'Failed to click ClipRust close button.' }
+        Wait-Condition { ![ClipPerf]::IsWindowVisible($hwnd) } 2500 'Interaction close button hide'
+        if (![ClipPerf]::FocusFixture($owner.Handle)) { throw 'Could not focus the synthetic owner.' }
+        [Windows.Forms.Application]::DoEvents()
+        Wait-Condition { [ClipPerf]::GetForegroundWindow() -eq $owner.Handle } 2500 'Fixture foreground'
+        [ClipPerf]::WinV()
+        Wait-Condition { [ClipPerf]::IsWindowVisible($hwnd) } 3000 'Interaction Win+V'
+        $result['WinVNonActivating'] = [ClipPerf]::GetForegroundWindow() -eq $owner.Handle
+        if (!$result.WinVNonActivating) { throw 'Win+V changed the foreground window.' }
+        $result['TrayRegistrationStatus'] = [ClipPerf]::TrayStatus($fixture.Id)
+        if ($result.TrayRegistrationStatus -ne 0) { throw 'Notification icon registration could not be verified.' }
+        [void][ClipPerf]::SetForegroundWindow($other.Handle)
+        [Windows.Forms.Application]::DoEvents()
+        Wait-Condition { [ClipPerf]::GetForegroundWindow() -eq $other.Handle } 2500 'Foreground program changed'
+        Wait-Condition { ![ClipPerf]::IsWindowVisible($hwnd) } 2500 'Foreground event hid passive ClipRust'
+        $result['ForegroundEventHidWindow'] = $true
+        if (![ClipPerf]::SelectTrayShow($fixture.Id)) { throw 'Native tray menu Show action could not be delivered.' }
+        Wait-Condition { [ClipPerf]::IsWindowVisible($hwnd) } 2500 'Tray Show brought back the window'
+        $result['TrayShowRestoredWindow'] = $true
         $result['Success'] = $true
         return
     }
@@ -394,6 +527,8 @@ try {
     $result['Error'] = $_.Exception.Message
     throw
 } finally {
+    if ($owner) { $owner.Dispose() }
+    if ($other) { $other.Dispose() }
     $result | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $out -Encoding utf8
     $result | ConvertTo-Json -Depth 5
     if ($fixture -and !$fixture.HasExited) {

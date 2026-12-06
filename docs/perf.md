@@ -187,3 +187,24 @@ P6 中位数较 P5 快 78.75 ms（9.8%），较 P1 快约 260.51 ms（26.3%）�
 - 通过：启动数据库初始化不执行保留清理；后台测试覆盖首轮及之后的循环、跨写入连接的排序、连接参数及索引计划。
 - 通过：43 项常规测试、8 项隔离原生测试（含 20 次复制仍无额外独立 SELECT）、Clippy 和 Release 构建。正式实例已恢复。
 - 本地截图：`dist/perf-p6/test-output.png`、`dist/perf-p6/100000/P6a-window.png`、`P6a-process-explorer.png`。同目录保留 P5/P6 八次原始 `*-visible.json`。复测沿用 `docs/perf-baseline.ps1 -Mode Visible -Count 100000`。
+
+## P7：Windows 渲染后端与 AccessKit
+
+G1 代码已使用 eframe/wgpu 并限定 DX12；仓库没有记录选用它是为了透明窗口。主界面当前为不透明设计。实机日志确认两套后端均使用同一 Intel Arc B390：DX12 与 OpenGL 3.3（驱动 32.0.101.8509），并非软件渲染假设。
+
+同一份 100,000 条合成库，四个 Release 各启动两次，先正序后逆序；每次首帧后等 2 秒再取七次可见内存采样。下表内存和首帧为两次结果的中间值。
+
+| 后端与功能 | EXE (MiB) | Working Set (MiB) | Private Bytes (MiB) | 首帧两次 (ms) | 首帧中位数 (ms) |
+|---|---:|---:|---:|---|---:|
+| DX12 + AccessKit | 9.42 | 473.13 | 454.67 | 1464.85 / 803.25 | 1134.05 |
+| DX12，无 AccessKit | 9.20 | 471.38 | 454.18 | 979.13 / 997.63 | 988.38 |
+| OpenGL + AccessKit | 6.30 | 93.62 | 73.33 | 815.03 / 677.43 | 746.23 |
+| OpenGL，无 AccessKit | 6.08 | 92.24 | 73.25 | 938.57 / 656.76 | 797.67 |
+
+- **主窗口效果通过。** 两个后端的边沿均为 `#26262A → #161618 → #111113`，窗口扩展样式相同；中文、emoji、工具栏、细边框和选中条一致。
+- **透明探针：OpenGL 通过，DX12 未通过。** 另建 .with_transparent(true) 探针，画面边缘不填充：OpenGL 的透明区保留蓝底 `#3264C8`，DX12 的同一区域呈黑色 `#000000`；两者都保留了 `#D9913F` 单像素边线和 `#111113` 画芯。探针与主 EXE 分开构建，未影响体积对照。
+- **Win+V、托盘及失焦通过。** 两个带 AccessKit 的候选实际保持原前台窗口、收到前台切换后隐藏、通过原生托盘菜单重新显示。
+- **选择 OpenGL + AccessKit。** 与 DX12 + AccessKit 相比，Private Bytes 下降约 381.34 MiB，EXE 约小 33%。OpenGL 下 AccessKit 约增加 0.08 MiB 私有内存、0.23 MiB 文件大小；开启时 Windows UI Automation 枚举到 7 个引用，包括筛选控件，关闭时该次探针没有取得控件。首帧样本少且波动大，无法归因 AccessKit 会让启动变快或变慢，因此保留无障碍支持。备用 DX12 构建：`cargo build --release --no-default-features --features renderer-wgpu,accesskit`。
+- 本地证据：`dist/perf-p7/100000` 的八份 `*-visible.json`、窗口和 Process Explorer 截图；`dist/perf-p7/alpha-{wgpu,glow}.png` 及 `alpha-results.json`；`dist/perf-p7-interaction/100000` 的真实交互结果。正式实例已恢复。
+
+默认 EXE（SHA-256 33f5600c1d2218f7f30a918799fb88dbcf1027a21269c0a37e30f06598b624c5）再次实测 OpenGL、Win+V 不抢焦点、前台变化隐藏和托盘显示通过。43 项常规测试、8 项隔离原生回归、OpenGL/DX12 Clippy 与默认 Release 通过。终端汇总截图：dist/perf-p7/test-output.png。

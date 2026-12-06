@@ -16,6 +16,41 @@ mod theme;
 mod tray;
 mod ui;
 
+#[cfg(not(any(feature = "renderer-wgpu", feature = "renderer-glow")))]
+compile_error!("Enable renderer-glow or renderer-wgpu.");
+
+fn renderer() -> eframe::Renderer {
+    #[cfg(feature = "renderer-glow")]
+    {
+        eframe::Renderer::Glow
+    }
+    #[cfg(all(feature = "renderer-wgpu", not(feature = "renderer-glow")))]
+    {
+        eframe::Renderer::Wgpu
+    }
+}
+
+fn log_renderer(cc: &eframe::CreationContext<'_>) {
+    let accesskit = cfg!(feature = "accesskit");
+    #[cfg(feature = "renderer-glow")]
+    if let Some(gl) = &cc.gl {
+        use eframe::glow::HasContext;
+        // eframe has made the OpenGL context current for this callback.
+        let (driver, device) = unsafe {
+            (
+                gl.get_parameter_string(eframe::glow::VERSION),
+                gl.get_parameter_string(eframe::glow::RENDERER),
+            )
+        };
+        tracing::info!(backend = "OpenGL", %driver, %device, accesskit, "renderer ready");
+    }
+    #[cfg(feature = "renderer-wgpu")]
+    if let Some(state) = &cc.wgpu_render_state {
+        let info = state.adapter.get_info();
+        tracing::info!(backend = ?info.backend, device = %info.name, accesskit, "renderer ready");
+    }
+}
+
 fn main() {
     match run() {
         Ok(()) => diagnostics::finish("exit_normal"),
@@ -61,12 +96,14 @@ fn run() -> config::Result<()> {
     );
     let options = eframe::NativeOptions {
         viewport,
+        renderer: renderer(),
         ..Default::default()
     };
     eframe::run_native(
         instance::TITLE,
         options,
         Box::new(move |cc| {
+            log_renderer(cc);
             theme::apply(&cc.egui_ctx, config.theme);
             theme::install_fonts(&cc.egui_ctx);
             let mut view = ui::MainView::new(store, config, database, target)
