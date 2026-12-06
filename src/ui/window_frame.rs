@@ -2,6 +2,7 @@ use crate::instance;
 use std::{
     cell::Cell,
     sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -12,10 +13,12 @@ use windows_sys::Win32::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             GWL_EXSTYLE, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT,
-            HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, MA_NOACTIVATE, STYLESTRUCT, SWP_NOACTIVATE,
-            SWP_NOZORDER, SetWindowPos, WINDOWPOS, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONUP,
-            WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-            WM_STYLECHANGING, WM_WINDOWPOSCHANGING, WS_EX_NOACTIVATE,
+            HTTOP, HTTOPLEFT, HTTOPRIGHT, IsWindowVisible, IsZoomed, KillTimer, MA_NOACTIVATE,
+            STYLESTRUCT, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowPos,
+            WINDOWPOS, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+            WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SHOWWINDOW,
+            WM_STYLECHANGING, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+            WS_EX_NOACTIVATE,
         },
     },
 };
@@ -23,6 +26,44 @@ use windows_sys::Win32::{
 static HAS_TITLE_BAR: AtomicBool = AtomicBool::new(false);
 const SUBCLASS_ID: usize = 0x4352;
 thread_local! { static DRAG: Cell<Option<Drag>> = const { Cell::new(None) }; }
+
+const PAINT_TIMER: usize = 0x435250;
+thread_local! {
+    static PAINT_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+pub fn schedule_repaint(deadline: Option<Instant>) {
+    let hwnd = instance::own_window();
+    if hwnd.is_null() || PAINT_DEADLINE.get() == deadline {
+        return;
+    }
+    clear_timer(hwnd);
+    if let Some(deadline) = deadline {
+        let millis = deadline
+            .saturating_duration_since(Instant::now())
+            .as_nanos()
+            .div_ceil(1_000_000);
+        if unsafe {
+            SetTimer(
+                hwnd,
+                PAINT_TIMER,
+                millis.clamp(1, u128::from(u32::MAX)) as u32,
+                None,
+            )
+        } != 0
+        {
+            PAINT_DEADLINE.set(Some(deadline));
+        }
+    }
+}
+
+fn clear_timer(hwnd: HWND) {
+    if PAINT_DEADLINE.take().is_some() {
+        unsafe {
+            KillTimer(hwnd, PAINT_TIMER);
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Drag {
@@ -59,6 +100,32 @@ unsafe extern "system" fn resize_proc(
     _: usize,
 ) -> LRESULT {
     match msg {
+        WM_TIMER if w == PAINT_TIMER => {
+            if let Some(deadline) = PAINT_DEADLINE.get() {
+                clear_timer(hwnd);
+                if unsafe { IsWindowVisible(hwnd) } != 0 {
+                    if Instant::now() < deadline {
+                        // WM_TIMER is tick-based and can arrive early relative to QPC.
+                        schedule_repaint(Some(deadline));
+                    } else {
+                        instance::post_ui_frame(hwnd);
+                    }
+                }
+            }
+            return 0;
+        }
+        WM_SHOWWINDOW if w == 0 => {
+            clear_timer(hwnd);
+            // Windows may suppress a normal invalidation on a hidden HWND.
+            // Deliver one final event so eframe leaves its redraw Poll state.
+            instance::post_ui_frame(hwnd);
+        }
+        WM_WINDOWPOSCHANGED
+            if l != 0 && unsafe { (*(l as *const WINDOWPOS)).flags & SWP_HIDEWINDOW != 0 } =>
+        {
+            clear_timer(hwnd);
+            instance::post_ui_frame(hwnd);
+        }
         WM_MOUSEACTIVATE if instance::is_passive() => return MA_NOACTIVATE as LRESULT,
         WM_STYLECHANGING if instance::is_passive() && w as i32 == GWL_EXSTYLE && l != 0 => {
             // winit reapplies its base styles on visibility changes.
@@ -134,6 +201,7 @@ unsafe extern "system" fn resize_proc(
                 }
             }
             if msg == WM_NCDESTROY {
+                clear_timer(hwnd);
                 unsafe {
                     RemoveWindowSubclass(hwnd, Some(resize_proc), SUBCLASS_ID);
                 }

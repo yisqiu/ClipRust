@@ -118,11 +118,13 @@ impl Monitor {
                 .name("cliprust-clipboard-writer".into())
                 .spawn(move || {
                     for capture in receive {
-                        let _order = changes.write_order();
+                        let order = changes.write_order();
                         match database.capture_row(&capture.text, &capture.source_app) {
                             Ok(row) => {
-                                if changes.captured(row, &capture.text) {
-                                    repaint.request_repaint();
+                                let published = changes.captured(row, &capture.text);
+                                drop(order);
+                                if published {
+                                    crate::instance::wake_ui(&repaint);
                                 }
                             }
                             Err(error) => {

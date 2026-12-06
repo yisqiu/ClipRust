@@ -253,7 +253,7 @@ impl TrayWindow {
                     if send.send(command).is_err() {
                         break;
                     }
-                    ctx.request_repaint();
+                    crate::instance::wake_ui(ctx);
                     if selection == EXIT {
                         let window = instance::own_window();
                         if !window.is_null() {

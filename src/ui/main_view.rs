@@ -18,6 +18,7 @@ use eframe::egui::{
     ViewportCommand, pos2, vec2,
 };
 use std::{
+    collections::HashMap,
     ops::Range,
     sync::mpsc::Receiver,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -86,7 +87,8 @@ pub struct MainView {
     hover_text: Option<(i64, String)>,
     full_preview: Option<String>,
     target: Option<paste::Target>,
-    target_locked: bool,
+    relative: RelativeTimes,
+    trace_frames: bool,
     status: Option<String>,
 }
 
@@ -145,7 +147,8 @@ impl MainView {
             hover_text: None,
             full_preview: None,
             target,
-            target_locked: false,
+            relative: RelativeTimes::default(),
+            trace_frames: std::env::var_os("CLIPRUST_PERF_FRAMES").is_some_and(|v| v == "1"),
             status: None,
         })
     }
@@ -197,10 +200,7 @@ impl MainView {
         for action in actions {
             match action {
                 TrayAction::Show(target) => {
-                    self.target_locked = target.is_some();
-                    if target.is_some() {
-                        self.target = target;
-                    }
+                    self.target = target;
                     self.show_passive(ctx);
                 }
                 TrayAction::Settings => {
@@ -225,7 +225,8 @@ impl MainView {
 
     fn handle_blur(&mut self, ctx: &Context) {
         let focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
-        if (self.was_focused && !focused || crate::instance::passive_owner_changed())
+        if self.was_focused
+            && !focused
             && self.config.hide_on_blur
             && !crate::instance::is_pinned()
             && self.settings.is_none()
@@ -731,7 +732,6 @@ impl MainView {
         paste::copy(&text)?;
         let stamp = self.db.touch(id)?;
         if insert && self.config.auto_paste {
-            self.target_locked = false;
             let pinned = crate::instance::is_pinned();
             let target = if pinned {
                 paste::previous_window().or(self.target)
@@ -786,7 +786,6 @@ impl MainView {
         self.settings = None;
         self.full_preview = None;
         self.hover_text = None;
-        self.target_locked = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
     }
     fn render(&mut self, ctx: &Context) {
@@ -904,7 +903,6 @@ impl MainView {
                     self.search_generation = self.search_generation.wrapping_add(1);
                     self.search_pending = false;
                     self.debounce = Some(Instant::now() + DEBOUNCE);
-                    ctx.request_repaint_after(DEBOUNCE);
                 }
             });
         CentralPanel::default()
@@ -950,7 +948,14 @@ impl MainView {
                 let gutter_extra = index_gutter_extra(self.total);
                 let rows = self.alternative.as_ref().unwrap_or(&self.recent).rows();
                 let list = area.show_rows(ui, ROW, rows.len(), |ui, range| {
-                    self.visible = range.clone();
+                    if self.visible != range {
+                        self.relative.labels.clear();
+                        self.visible = range.clone();
+                    }
+                    self.relative.begin(self.config.language);
+                    self.relative
+                        .labels
+                        .retain(|id, _| rows[range.clone()].iter().any(|row| row.id == *id));
                     for index in range {
                         let row = &rows[index];
                         let chosen = self.selected == Some(row.id);
@@ -961,7 +966,7 @@ impl MainView {
                             gutter_extra,
                             chosen,
                             &p,
-                            self.config.language,
+                            (self.config.language, self.relative.label(row)),
                         );
                         if let Some(rect) = hover {
                             hovered = Some((row.id, rect));
@@ -981,7 +986,12 @@ impl MainView {
                         .as_ref()
                         .is_none_or(|(cached, _)| *cached != id)
                     {
-                        self.hover_text = self.db.content(id).ok().flatten().map(|text| (id, text));
+                        self.hover_text = self
+                            .db
+                            .hover_content(id)
+                            .ok()
+                            .flatten()
+                            .map(|text| (id, text));
                     }
                     if let Some((_, text)) = &self.hover_text {
                         paint_hover_preview(ctx, rect, list.inner_rect, text, &p);
@@ -1060,10 +1070,7 @@ impl eframe::App for MainView {
         self.tray_actions(ctx);
         match self.hotkeys.as_ref().and_then(Hotkeys::invocation) {
             Some(Invocation::Show(target)) => {
-                self.target_locked = target.is_some();
-                if target.is_some() {
-                    self.target = target;
-                }
+                self.target = target;
                 self.show_passive(ctx);
             }
             Some(Invocation::Hide) if !crate::instance::is_pinned() => self.close_history(ctx),
@@ -1076,46 +1083,41 @@ impl eframe::App for MainView {
             self.trim_recent();
         }
         self.native_visible = visible;
+        let mut retry = None;
         {
             let feed = self.feed.clone();
             if let Some(_order) = feed.try_write_order() {
                 self.receive_changes();
                 self.receive_search();
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(8));
+            } else if visible {
+                retry = Some(Instant::now() + Duration::from_millis(8));
             }
+        }
+        if self.trace_frames {
+            tracing::info!(visible, "P4 UI update");
+        }
+        if !visible {
+            super::window_frame::schedule_repaint(None);
+            return;
         }
         if self.settings.is_some() {
             self.settings_view(ctx);
+            super::window_frame::schedule_repaint(retry);
             return;
         }
-        if !self.target_locked
-            && let Some(target) = paste::previous_window()
-        {
-            self.target = Some(target);
-        }
         let now = Instant::now();
-        if let Some(deadline) = self.debounce {
-            if now >= deadline {
-                self.debounce = None;
-                self.effective_query = self.query.clone();
-                if self.perf_trace {
-                    tracing::info!(
-                        overdue_ms = now.duration_since(deadline).as_secs_f64() * 1000.0,
-                        "search debounce dispatched"
-                    );
-                }
-                self.refresh(true);
-            } else {
-                // An intervening input or paint can replace the scheduled wake.
-                ctx.request_repaint_after(deadline.duration_since(now));
+        if let Some(deadline) = self.debounce
+            && now >= deadline
+        {
+            self.debounce = None;
+            self.effective_query = self.query.clone();
+            if self.perf_trace {
+                tracing::info!(
+                    overdue_ms = now.duration_since(deadline).as_secs_f64() * 1000.0,
+                    "search debounce dispatched"
+                );
             }
-        }
-        if visible {
-            ctx.request_repaint_after(Duration::from_secs(60));
-        }
-        if crate::instance::is_passive() && self.config.hide_on_blur {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            self.refresh(true);
         }
         if self.full_preview.is_some()
             && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
@@ -1125,6 +1127,15 @@ impl eframe::App for MainView {
             self.commands(ctx);
         }
         self.render(ctx);
+        let relative = if self.rows().is_empty() {
+            None
+        } else {
+            self.relative.refreshed.map(|at| at + RelativeTimes::PERIOD)
+        };
+        let deadline = [relative, self.debounce, retry].into_iter().flatten().min();
+        if crate::instance::is_own_window_visible() {
+            super::window_frame::schedule_repaint(deadline);
+        }
     }
 
     fn on_exit(&mut self) {
@@ -1173,7 +1184,7 @@ fn render_row(
     gutter_extra: f32,
     selected: bool,
     p: &Palette,
-    language: Language,
+    (language, time): (Language, &str),
 ) -> (Option<Rect>, Option<RowAction>) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
     let state = ui.interact(rect, Id::new(("clip", row.id)), Sense::click());
@@ -1283,7 +1294,7 @@ fn render_row(
         painter.text(
             pos2(rect.right() - 8.0, rect.center().y),
             Align2::RIGHT_CENTER,
-            relative_time(row.last_used_at, language),
+            time,
             FontId::proportional(11.0),
             p.muted,
         );
@@ -1351,11 +1362,52 @@ fn paint_hover_preview(ctx: &Context, rect: Rect, viewport: Rect, text: &str, p:
     painter.galley(pos2(rect.left(), top), galley, p.ink);
 }
 
-fn relative_time(ms: i64, lang: Language) -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64;
+#[derive(Default)]
+struct RelativeTimes {
+    labels: HashMap<i64, (i64, String)>,
+    refreshed: Option<Instant>,
+    language: Option<Language>,
+    now: i64,
+}
+
+impl RelativeTimes {
+    const PERIOD: Duration = Duration::from_secs(60);
+
+    fn begin(&mut self, language: Language) {
+        if self.language == Some(language) && self.remaining() != Duration::ZERO {
+            return;
+        }
+        self.labels.clear();
+        self.language = Some(language);
+        self.refreshed = Some(Instant::now());
+        self.now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+    }
+
+    fn remaining(&self) -> Duration {
+        self.refreshed.map_or(Duration::ZERO, |at| {
+            Self::PERIOD.saturating_sub(at.elapsed())
+        })
+    }
+
+    fn label(&mut self, row: &RowLite) -> &str {
+        let stamp = row.last_used_at;
+        let lang = self.language.expect("relative time cache initialized");
+        let now = self.now;
+        let entry = self
+            .labels
+            .entry(row.id)
+            .or_insert_with(|| (stamp, relative_time(stamp, now, lang)));
+        if entry.0 != stamp {
+            *entry = (stamp, relative_time(stamp, now, lang));
+        }
+        &entry.1
+    }
+}
+
+fn relative_time(ms: i64, now: i64, lang: Language) -> String {
     let seconds = now.saturating_sub(ms).max(0) / 1000;
     if seconds < 60 {
         tr(lang, "刚刚", "Now").into()
@@ -1375,6 +1427,28 @@ fn tr<'a>(lang: Language, zh: &'a str, en: &'a str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_labels_refresh_on_stamp_language_and_minute() {
+        let mut cache = RelativeTimes::default();
+        cache.begin(Language::English);
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let mut row = db.capture_row("text", "fixture").unwrap().row;
+        row.last_used_at = cache.now - 61_000;
+        assert_eq!(cache.label(&row), "1m ago");
+        let first = cache.refreshed;
+        cache.begin(Language::English);
+        assert_eq!(cache.refreshed, first);
+        row.last_used_at = cache.now;
+        assert_eq!(cache.label(&row), "Now");
+        cache.begin(Language::Chinese);
+        assert_eq!(cache.label(&row), "刚刚");
+        cache.refreshed = Some(Instant::now() - RelativeTimes::PERIOD);
+        cache.begin(Language::Chinese);
+        assert!(cache.labels.is_empty());
+        assert!(cache.remaining() > Duration::from_secs(59));
+    }
 
     fn await_search(view: &mut MainView) {
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -1677,7 +1751,7 @@ mod tests {
                             0.0,
                             false,
                             &Palette::new(crate::config::Theme::Dark),
-                            Language::Chinese,
+                            (Language::Chinese, "刚刚"),
                         );
                         positions.push(ui.next_widget_position().y);
                     });
@@ -1748,7 +1822,7 @@ mod tests {
                             0.0,
                             false,
                             &Palette::new(view.config.theme),
-                            view.config.language,
+                            (view.config.language, "Now"),
                         )
                         .1;
                     });

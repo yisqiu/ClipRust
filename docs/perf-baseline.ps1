@@ -1,12 +1,13 @@
 #Requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateSet('Seed','Check','Measure','Search','SearchOnly')][string]$Mode = 'Seed',
+    [ValidateSet('Seed','Check','Measure','Search','SearchOnly','Idle')][string]$Mode = 'Seed',
     [ValidateSet(5000,100000)][int]$Count = 5000,
     [string]$FixtureRoot = (Join-Path (Split-Path $PSScriptRoot) 'dist\perf-fixtures'),
     [string]$Executable = (Join-Path (Split-Path $PSScriptRoot) 'dist\ClipRust-v0.1.10.exe'),
     [ValidateRange(60,600)][int]$HiddenSeconds = 60,
-    [ValidateRange(0,300)][int]$HoldSeconds = 0
+    [ValidateRange(0,300)][int]$HoldSeconds = 0,
+    [ValidateRange(5,180)][int]$VisibleIdleSeconds = 65
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -159,6 +160,22 @@ public static class ClipPerf {
             }
         } finally {if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);}
     }
+    [DllImport("kernel32",SetLastError=true)]
+    public static extern bool QueryProcessCycleTime(IntPtr process,out ulong cycles);
+    public static bool CloseClick(IntPtr h) {
+        var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            Rect r;if(!GetWindowRect(h,out r))return false;
+            var scale=GetDpiForWindow(h)/96.0;
+            var p=new Point{X=r.Right-(int)(20*scale),Y=r.Top+(int)(16*scale)};
+            if(WindowFromPoint(p)!=h || !SetCursorPos(p.X,p.Y))return false;
+            System.Threading.Thread.Sleep(180);
+            mouse_event(2,0,0,0,UIntPtr.Zero);
+            System.Threading.Thread.Sleep(50);
+            mouse_event(4,0,0,0,UIntPtr.Zero);
+            return true;
+        } finally {if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);}
+    }
     public static bool SearchClick(IntPtr h) {
         var old=SetThreadDpiAwarenessContext(new IntPtr(-4));
         try {
@@ -213,13 +230,14 @@ $si.UseShellExecute = $false
 $si.Environment['APPDATA'] = $roaming
 $si.Environment['LOCALAPPDATA'] = $local
 if ($Mode -eq 'SearchOnly') { $si.Environment['CLIPRUST_PERF_TRACE'] = '1' }
+if ($Mode -eq 'Idle') { $si.Environment['CLIPRUST_PERF_FRAMES'] = '1' }
 $result = [ordered]@{
     RecordedAt = (Get-Date).ToString('o')
     Records = $Count
     SHA256 = (Get-FileHash -LiteralPath $si.FileName).Hash
     HiddenTargetSeconds = $HiddenSeconds
 }
-$out = Join-Path $case $(if ($Mode -eq 'SearchOnly') { 'search-only.json' } else { 'measurement.json' })
+$out = Join-Path $case $(if ($Mode -eq 'SearchOnly') { 'search-only.json' } elseif ($Mode -eq 'Idle') { 'idle.json' } else { 'measurement.json' })
 $fixture = $null
 if ($Mode -eq 'Search') {
     if (!(Test-Path -LiteralPath $out)) { throw 'Measure must record all non-search data first.' }
@@ -241,6 +259,60 @@ try {
     }
     Wait-Condition { [ClipPerf]::HasInitialFrame([ClipPerf]::Window($fixture.Id)) } 15000 'First painted frame'
     $hwnd = [ClipPerf]::Window($fixture.Id)
+    if ($Mode -eq 'Idle') {
+        function Read-IdleInterval([int]$seconds, [bool]$expectVisible) {
+            if ([ClipPerf]::IsWindowVisible($hwnd) -ne $expectVisible) { throw 'Unexpected visibility before idle sample.' }
+            $before = Read-Process $fixture.Id
+            $first = [DateTimeOffset]::UtcNow
+            $cyclesBefore = 0UL
+            if (![ClipPerf]::QueryProcessCycleTime($fixture.Handle, [ref]$cyclesBefore)) { throw 'Could not sample process cycles.' }
+            Start-Sleep -Seconds $seconds
+            $cyclesAfter = 0UL
+            if (![ClipPerf]::QueryProcessCycleTime($fixture.Handle, [ref]$cyclesAfter)) { throw 'Could not read final process cycles.' }
+            $last = [DateTimeOffset]::UtcNow
+            $after = Read-Process $fixture.Id
+            if ([ClipPerf]::IsWindowVisible($hwnd) -ne $expectVisible) { throw 'Unexpected visibility after idle sample.' }
+            $updates = @(Get-ChildItem -LiteralPath (Join-Path $roaming 'ClipRust') -Filter 'cliprust.log.*' -File |
+                ForEach-Object { Get-Content -LiteralPath $_.FullName -Tail 20000 } |
+                ForEach-Object {
+                    if ($_ -match '^(\S+)\s+INFO\s+.*?: P4 UI update visible=') {
+                        $stamp = [DateTimeOffset]::Parse($Matches[1])
+                        if ($stamp -ge $first -and $stamp -le $last) { $stamp }
+                    }
+                })
+            $busiest = 0
+            for ($n=0; $n -lt $updates.Count; $n++) {
+                $bin = 1
+                while ($n+$bin -lt $updates.Count -and ($updates[$n+$bin]-$updates[$n]).TotalSeconds -lt 1) { $bin++ }
+                $busiest = [Math]::Max($busiest,$bin)
+                if ($busiest -gt 20) { break }
+            }
+            [ordered]@{
+                StartedAt=$first.ToString('o'); StoppedAt=$last.ToString('o')
+                ElapsedMilliseconds=[math]::Round(($last-$first).TotalMilliseconds,2)
+                CpuDeltaMilliseconds=$after.CpuMilliseconds-$before.CpuMilliseconds
+                CyclesDelta=$cyclesAfter-$cyclesBefore
+                Updates=$updates.Count; MaxUpdatesInOneSecond=$busiest
+                WorkingSetBytes=$after.WorkingSetBytes; PrivateBytes=$after.PrivateBytes
+            }
+        }
+        Start-Sleep -Seconds 2
+        $result['VisibleIdle'] = Read-IdleInterval $VisibleIdleSeconds $true
+        if (![ClipPerf]::CloseClick($hwnd)) { throw 'Could not click verified close button.' }
+        Wait-Condition { ![ClipPerf]::IsWindowVisible($hwnd) } 2500 'Close button hide'
+        Start-Sleep -Seconds 2
+        $result['HiddenIdle'] = Read-IdleInterval $HiddenSeconds $false
+        try {
+            [ClipPerf]::WinV()
+            Wait-Condition { [ClipPerf]::HasFrameFast($hwnd,$true) } 2500 'Win+V after idle'
+            $result['SummonAfterIdle'] = $true
+        } catch {
+            $result['SummonAfterIdle'] = $false
+            $result['SummonError'] = $_.Exception.Message
+        }
+        $result['Success'] = $true
+        return
+    }
     if ($Mode -eq 'Measure') {
     $result['FirstFrameMilliseconds'] = [Math]::Round($timer.Elapsed.TotalMilliseconds,2)
     Start-Sleep -Milliseconds 700

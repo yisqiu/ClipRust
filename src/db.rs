@@ -439,6 +439,18 @@ impl Database {
             .optional()?)
     }
 
+    pub fn hover_content(&self, id: i64) -> Result<Option<String>> {
+        self.record_select();
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT substr(content,1,4096) FROM clips WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn cleanup(&mut self, retention_days: i64, max_items: i64) -> Result<usize> {
         self.cleanup_at(now_ms(), retention_days, max_items)
     }
@@ -542,7 +554,7 @@ impl CleanupWorker {
                             if let Some((feed, ctx)) = &notify
                                 && feed.removed(ids)
                             {
-                                ctx.request_repaint();
+                                crate::instance::wake_ui(ctx);
                             }
                         }
                         Err(error) => tracing::error!(%error, "scheduled database cleanup failed"),
@@ -693,6 +705,17 @@ mod tests {
         assert_eq!(rows[0].copy_count, 2);
         assert!(rows[0].favorite);
         assert!(rows[0].last_used_at > rows[0].created_at);
+    }
+
+    #[test]
+    fn hover_preview_limits_unicode_and_keeps_full_copy_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let text = "中😀".repeat(6_000);
+        let id = db.capture(&text, "fixture").unwrap();
+        assert_eq!(db.hover_content(id).unwrap().unwrap(), "中😀".repeat(2_048));
+        assert_eq!(db.content(id).unwrap().as_deref(), Some(text.as_str()));
+        assert!(db.hover_content(id + 1).unwrap().is_none());
     }
 
     #[test]

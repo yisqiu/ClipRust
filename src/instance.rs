@@ -11,9 +11,10 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{
         FindWindowW, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
         GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible,
-        MB_ICONERROR, MB_ICONWARNING, MessageBoxW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WS_EX_NOACTIVATE,
+        MB_ICONERROR, MB_ICONWARNING, MessageBoxW, PostMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
+        SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WM_PAINT,
+        WS_EX_NOACTIVATE,
     },
 };
 
@@ -87,7 +88,7 @@ pub fn show_warning(message: &str) {
 }
 
 pub fn own_window() -> HWND {
-    let wnd = unsafe { FindWindowW(ptr::null(), wide(TITLE).as_ptr()) };
+    let wnd = unsafe { FindWindowW(ptr::null(), windows_sys::w!("ClipRust")) };
     let mut pid = 0;
     if !wnd.is_null() {
         unsafe {
@@ -146,6 +147,23 @@ pub fn is_own_window_visible() -> bool {
     let hwnd = own_window();
     !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) } != 0
 }
+pub fn post_ui_frame(window: HWND) {
+    // Unlike an invalidation, a posted message reaches winit even when
+    // the history window is hidden. It does not show or activate it.
+    unsafe {
+        PostMessageW(window, WM_PAINT, 0, 0);
+    }
+}
+
+pub fn wake_ui(ctx: &eframe::egui::Context) {
+    let window = own_window();
+    if !window.is_null() && unsafe { IsWindowVisible(window) } == 0 {
+        post_ui_frame(window);
+    } else {
+        ctx.request_repaint();
+    }
+}
+
 pub fn hide_own_window() {
     let window = own_window();
     if !window.is_null() {

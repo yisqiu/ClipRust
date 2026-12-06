@@ -7,24 +7,43 @@ use std::{
     thread::{self, JoinHandle},
 };
 use windows_sys::Win32::{
-    Foundation::{LPARAM, LRESULT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
+        Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
         Input::KeyboardAndMouse::{
             MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
             UnregisterHotKey,
         },
         WindowsAndMessaging::{
-            CallNextHookEx, GA_ROOT, GetAncestor, GetMessageW, HC_ACTION, IsWindowVisible, MSG,
-            MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
-            UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_HOTKEY, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-            WM_QUIT, WM_RBUTTONDOWN, WindowFromPoint,
+            CallNextHookEx, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GetAncestor, GetMessageW, HC_ACTION,
+            IsWindowVisible, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+            SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP,
+            WM_HOTKEY, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WindowFromPoint,
         },
     },
 };
 
 const CHANGE: u32 = WM_APP + 17;
 const OUTSIDE_CLICK: u32 = WM_APP + 18;
+
+const FOREGROUND_CHANGED: u32 = WM_APP + 19;
+
+unsafe extern "system" fn foreground_changed(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    if instance::dismiss_on_outside_click() && instance::passive_owner_changed() {
+        unsafe {
+            PostThreadMessageW(GetCurrentThreadId(), FOREGROUND_CHANGED, 0, 0);
+        }
+    }
+}
 
 /// Observe button-down only to dismiss this popup. Never consume or store input.
 unsafe extern "system" fn outside_click(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -120,6 +139,13 @@ impl Hotkeys {
                 if mouse_hook.is_null() {
                     tracing::warn!(error = %io::Error::last_os_error(), "outside click observer unavailable");
                 }
+                let foreground_hook = unsafe { SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, null_mut(),
+                    Some(foreground_changed), 0, 0, WINEVENT_OUTOFCONTEXT,
+                ) };
+                if foreground_hook.is_null() {
+                    tracing::warn!(error = %io::Error::last_os_error(), "foreground observer unavailable");
+                }
                 let mut current: [Option<(Shortcut, i32)>; 2] = [None; 2];
                 while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
                     match msg.message {
@@ -127,7 +153,15 @@ impl Hotkeys {
                             instance::hide_own_window();
                             crate::diagnostics::event("window_hidden_outside_click");
                             let _ = activations.send(Invocation::Hide);
-                            ctx.request_repaint();
+                            crate::instance::wake_ui(&ctx);
+                        }
+                        FOREGROUND_CHANGED if instance::dismiss_on_outside_click()
+                            && instance::passive_owner_changed() =>
+                        {
+                            instance::hide_own_window();
+                            crate::diagnostics::event("window_hidden_foreground_changed");
+                            let _ = activations.send(Invocation::Hide);
+                            crate::instance::wake_ui(&ctx);
                         }
                         CHANGE => {
                             if let Ok((action, want, reply)) = command_rx.try_recv() {
@@ -154,7 +188,7 @@ impl Hotkeys {
                                 instance::Toggle::KeepPinned => continue,
                             };
                             let _ = activations.send(invocation);
-                            ctx.request_repaint();
+                            crate::instance::wake_ui(&ctx);
                         }
                         WM_HOTKEY => {
                             if let Some((key, id)) = current[Action::PlainPaste as usize]
@@ -166,6 +200,9 @@ impl Hotkeys {
                         }
                         _ => {}
                     }
+                }
+                if !foreground_hook.is_null() {
+                    unsafe { UnhookWinEvent(foreground_hook); }
                 }
                 if !mouse_hook.is_null() {
                     unsafe { UnhookWindowsHookEx(mouse_hook); }

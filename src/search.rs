@@ -56,7 +56,7 @@ impl Search {
                     if results.send(Reply { query, rows }).is_err() {
                         break;
                     }
-                    ctx.request_repaint();
+                    crate::instance::wake_ui(&ctx);
                 }
             })?;
         Ok(Self { send, replies })
