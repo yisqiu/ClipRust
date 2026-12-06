@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const ROW: f32 = 35.0;
+const ROW: f32 = 31.0;
 const DEBOUNCE: Duration = Duration::from_millis(150);
 const DB_CHECK: Duration = Duration::from_millis(160);
 const SEARCH: &str = "cliprust-search";
@@ -583,13 +583,21 @@ impl MainView {
                 }
                 let mut action = None;
                 let mut clicked = None;
+                let gutter_extra = index_gutter_extra(self.rows.len());
                 area.show_rows(ui, ROW, self.rows.len(), |ui, range| {
                     self.visible = range.clone();
                     for index in range {
                         let row = &self.rows[index];
                         let chosen = self.selected == Some(row.id);
-                        let (hit, event) =
-                            render_row(ui, row, index, chosen, &p, self.config.language);
+                        let (hit, event) = render_row(
+                            ui,
+                            row,
+                            index,
+                            gutter_extra,
+                            chosen,
+                            &p,
+                            self.config.language,
+                        );
                         if hit {
                             clicked = Some(row.id);
                         }
@@ -720,10 +728,16 @@ fn keys(ctx: &Context) -> Vec<Command> {
     })
 }
 
+fn index_gutter_extra(total: usize) -> f32 {
+    // Reserve extra space only once, for the longest index in the list.
+    total.max(1).ilog10().saturating_sub(2) as f32 * 6.5
+}
+
 fn render_row(
     ui: &mut Ui,
     row: &Clip,
     index: usize,
+    gutter_extra: f32,
     selected: bool,
     p: &Palette,
     language: Language,
@@ -755,13 +769,16 @@ fn render_row(
         Stroke::new(1.0_f32, p.border),
     );
     painter.text(
-        pos2(rect.left() + 13.0, rect.center().y),
+        pos2(rect.left() + 7.0, rect.center().y),
         Align2::LEFT_CENTER,
         index + 1,
         FontId::monospace(10.0),
         p.muted,
     );
-    let badge = Rect::from_center_size(pos2(rect.left() + 51.0, rect.center().y), vec2(21.0, 20.0));
+    let badge = Rect::from_center_size(
+        pos2(rect.left() + 36.0 + gutter_extra, rect.center().y),
+        vec2(21.0, 20.0),
+    );
     painter.rect_filled(badge, 4, p.hover);
     let symbol = if row.pinned {
         "\u{e718}"
@@ -783,9 +800,9 @@ fn render_row(
     );
     let tail = if hovered { 104.0 } else { 84.0 };
     let content = Rect::from_min_max(
-        pos2(rect.left() + 69.0, rect.top() + 1.0),
+        pos2(rect.left() + 52.0 + gutter_extra, rect.top() + 1.0),
         pos2(
-            (rect.right() - tail - 8.0).max(rect.left() + 70.0),
+            (rect.right() - tail - 8.0).max(rect.left() + 53.0 + gutter_extra),
             rect.bottom() - 1.0,
         ),
     );
@@ -822,7 +839,10 @@ fn render_row(
         .enumerate()
         {
             let area = Rect::from_min_size(
-                pos2(rect.right() - 103.0 + slot as f32 * 24.0, rect.top() + 5.0),
+                pos2(
+                    rect.right() - 103.0 + slot as f32 * 24.0,
+                    rect.center().y - 12.5,
+                ),
                 vec2(23.0, 25.0),
             );
             // Register hit targets without advancing the list layout.
@@ -997,6 +1017,7 @@ mod tests {
                             ui,
                             &rows[0],
                             0,
+                            0.0,
                             false,
                             &Palette::new(crate::config::Theme::Dark),
                             Language::Chinese,
@@ -1010,6 +1031,13 @@ mod tests {
             positions.windows(2).all(|pair| pair[0] == pair[1]),
             "{positions:?}"
         );
+    }
+    #[test]
+    fn compact_index_gutter_keeps_room_for_larger_history() {
+        assert_eq!(index_gutter_extra(0), 0.0);
+        assert_eq!(index_gutter_extra(999), 0.0);
+        assert_eq!(index_gutter_extra(1_000), 6.5);
+        assert_eq!(index_gutter_extra(100_000), 19.5);
     }
     fn click_row(pos: egui::Pos2) -> Option<RowAction> {
         let fixture = tempfile::tempdir().unwrap();
@@ -1044,6 +1072,7 @@ mod tests {
                             ui,
                             &view.rows[0],
                             0,
+                            0.0,
                             false,
                             &Palette::new(view.config.theme),
                             view.config.language,
