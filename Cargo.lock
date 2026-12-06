@@ -563,6 +563,7 @@ version = "0.1.10"
 dependencies = [
  "eframe",
  "memchr",
+ "memmap2",
  "rusqlite",
  "serde",
  "sha2",

@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateSet('Seed','Check','Measure','Search','SearchOnly','Idle')][string]$Mode = 'Seed',
+    [ValidateSet('Seed','Check','Measure','Search','SearchOnly','Idle','Visible')][string]$Mode = 'Seed',
     [ValidateSet(5000,100000)][int]$Count = 5000,
     [string]$FixtureRoot = (Join-Path (Split-Path $PSScriptRoot) 'dist\perf-fixtures'),
     [string]$Executable = (Join-Path (Split-Path $PSScriptRoot) 'dist\ClipRust-v0.1.10.exe'),
@@ -237,7 +237,7 @@ $result = [ordered]@{
     SHA256 = (Get-FileHash -LiteralPath $si.FileName).Hash
     HiddenTargetSeconds = $HiddenSeconds
 }
-$out = Join-Path $case $(if ($Mode -eq 'SearchOnly') { 'search-only.json' } elseif ($Mode -eq 'Idle') { 'idle.json' } else { 'measurement.json' })
+$out = Join-Path $case $(if ($Mode -eq 'SearchOnly') { 'search-only.json' } elseif ($Mode -eq 'Idle') { 'idle.json' } elseif ($Mode -eq 'Visible') { 'visible.json' } else { 'measurement.json' })
 $fixture = $null
 if ($Mode -eq 'Search') {
     if (!(Test-Path -LiteralPath $out)) { throw 'Measure must record all non-search data first.' }
@@ -259,6 +259,20 @@ try {
     }
     Wait-Condition { [ClipPerf]::HasInitialFrame([ClipPerf]::Window($fixture.Id)) } 15000 'First painted frame'
     $hwnd = [ClipPerf]::Window($fixture.Id)
+    if ($Mode -eq 'Visible') {
+        $result['FirstFrameMilliseconds'] = [Math]::Round($timer.Elapsed.TotalMilliseconds,2)
+        Start-Sleep -Seconds 2
+        $result['Samples'] = @(1..7 | ForEach-Object {
+            if (![ClipPerf]::IsWindowVisible($hwnd)) { throw 'Visible memory sample lost its window.' }
+            $memory = Read-Process $fixture.Id
+            if ($_ -lt 7) { Start-Sleep -Milliseconds 250 }
+            $memory
+        })
+        $result['WorkingSetMedianBytes'] = ($result.Samples.WorkingSetBytes | Sort-Object)[3]
+        $result['PrivateMedianBytes'] = ($result.Samples.PrivateBytes | Sort-Object)[3]
+        $result['Success'] = $true
+        return
+    }
     if ($Mode -eq 'Idle') {
         function Read-IdleInterval([int]$seconds, [bool]$expectVisible) {
             if ([ClipPerf]::IsWindowVisible($hwnd) -ne $expectVisible) { throw 'Unexpected visibility before idle sample.' }

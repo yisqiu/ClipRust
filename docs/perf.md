@@ -144,3 +144,24 @@
 - 行相对时间按分钟缓存。测试覆盖时间戳变化、语言切换和超过一分钟。悬停查询限制 4,096 个 Unicode 字符，复制仍可取全文。
 - P3 搜索回归：同一候选提交到画面 36.83 ms，含输入及防抖 258.12 ms。38 项常规测试、8 项隔离原生回归、Clippy 和 Release 构建通过。
 - 实机原始记录：`dist/perf-p4/100000/idle.json`、`search-only.json`。截图：`dist/perf-p4/test-output.png`（含周期差）、`dist/perf-p4/100000/unattended-hidden-process-explorer.png`（隐藏时工作集和私有内存）、`search-window.png`。正式实例已恢复。
+
+## P5：系统字体使用文件映射
+
+三个系统字体共 32,923,092 字节（31.40 MiB）。`memmap2` 使用只读、拒绝写入与替换的文件句柄，每件字体最大映射 64 MiB；三个映射由进程级 OnceLock 持有，egui 字体数据借用静态切片。字体缺失、无法映射时保留 egui 默认字体，图标族也有内置回退。Windows VirtualQuery 测试验证字节位于 MEM_MAPPED，且 egui 使用同一指针；字形测试覆盖中文、emoji 和设置、置顶、收藏图标。不需要复制字体进安装包。
+
+原 epaint 对 `Cow::Owned` 字体构造 FontVec 时还克隆一次字节；从静态切片构造 FontRef 可避免这两份私有堆副本。实际量级由以下进程样本验证。
+
+相同 100,000 条隔离合成库、同样字体内容和窗口配置，按 P4/P5/P5/P4 顺序启动；首帧后等待 2 秒，每次每隔 250 ms 取样，共 7 次并取中位数。P4 EXE SHA-256 `a93939d70b4c99e2aec218decd40de027c6d897eee1145cb15cd25523af06058`；P5 为 `191b5aeab8d1afc1e89c0199c33451af3f1fd528de3ebdd982bf7333e8500a7e`。
+
+| 样本 | Private Bytes (MiB) | Working Set (MiB) | 首帧 (ms) |
+|---|---:|---:|---:|
+| P4a | 517.95 | 530.99 | 1334.48 |
+| P5a | 456.38 | 480.45 | 1025.38 |
+| P5b | 454.87 | 467.91 | 764.55 |
+| P4b | 517.47 | 530.64 | 791.55 |
+
+两次采样的中间值：Private Bytes 约 517.71 → 455.63 MiB，下降 62.09 MiB（约 12%）；P1 10 万条可见基线为 561.63 MiB，累计下降约 106 MiB。首帧取样波动较大，不从这两组数据单独推断字体对启动时间的贡献。对照界面的中文、两种 emoji 与工具栏、置顶图标外观一致；记录相对时间随取样时间变化。
+
+- 40 项常规测试、Clippy 与 Release 构建通过。正式 ClipRust 已恢复。
+- 本地证据：`dist/perf-p5/test-output.png`；`dist/perf-p5/100000` 下的 P4a/P5a 窗口、Process Explorer 截图及四份原始 `*-visible.json`。
+- 复测：`docs/perf-baseline.ps1 -Mode Visible -Count 100000`，加 `-FixtureRoot` 和 `-Executable` 指向对应合成库与候选。
