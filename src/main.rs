@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod config;
+pub mod db;
 mod instance;
 mod theme;
 mod ui;
@@ -18,6 +19,14 @@ fn run() -> config::Result<()> {
     let mut store = config::Store::system()?;
     store.initialize_log()?;
     let (config, recovered) = store.load()?;
+    let mut database = db::Database::open(&config.storage_dir)?;
+    let removed = database.cleanup(config.retention_days, config.max_items)?;
+    tracing::info!(removed, "startup cleanup finished");
+    let _cleanup = db::CleanupWorker::start(
+        config.storage_dir.clone(),
+        config.retention_days,
+        config.max_items,
+    )?;
     if recovered {
         instance::show_warning(
             "配置文件已损坏。原文件已备份为 config.toml.bak，本次使用默认设置。\nConfiguration restored from defaults. The original was saved as config.toml.bak.",
