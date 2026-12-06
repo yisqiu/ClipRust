@@ -1,0 +1,72 @@
+use std::{io, ptr, thread, time::Duration};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE},
+    System::Threading::CreateMutexW,
+    UI::WindowsAndMessaging::{
+        FindWindowW, IsIconic, MB_ICONERROR, MessageBoxW, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+        ShowWindowAsync,
+    },
+};
+
+pub const TITLE: &str = "ClipRust";
+const MUTEX: &str = "Local\\ClipRust.Desktop.5FD66292";
+
+pub struct Instance(HANDLE);
+
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain([0]).collect()
+}
+
+impl Instance {
+    pub fn acquire() -> io::Result<Option<Self>> {
+        let name = wide(MUTEX);
+        // The handle lifetime keeps the named kernel object alive. No thread owns the mutex.
+        let handle = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
+        let code = unsafe { GetLastError() };
+        if handle.is_null() {
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+        let instance = Self(handle);
+        if code == ERROR_ALREADY_EXISTS {
+            let title = wide(TITLE);
+            for _ in 0..100 {
+                let window = unsafe { FindWindowW(ptr::null(), title.as_ptr()) };
+                if !window.is_null() {
+                    unsafe {
+                        let show = if IsIconic(window) != 0 {
+                            SW_RESTORE
+                        } else {
+                            SW_SHOW
+                        };
+                        ShowWindowAsync(window, show);
+                        SetForegroundWindow(window);
+                    }
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Ok(None)
+        } else {
+            Ok(Some(instance))
+        }
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+pub fn show_error(message: &str) {
+    unsafe {
+        MessageBoxW(
+            ptr::null_mut(),
+            wide(message).as_ptr(),
+            wide(TITLE).as_ptr(),
+            MB_ICONERROR,
+        );
+    }
+}
