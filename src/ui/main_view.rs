@@ -515,11 +515,11 @@ impl MainView {
     }
     fn render(&mut self, ctx: &Context) {
         let p = Palette::new(self.config.theme);
-        TopBottomPanel::bottom("history-footer")
+        TopBottomPanel::top("history-toolbar")
             .frame(
                 Frame::new()
                     .fill(p.surface)
-                    .inner_margin(egui::Margin::symmetric(12, 9))
+                    .inner_margin(egui::Margin::symmetric(12, 5))
                     .stroke(Stroke::new(1.0_f32, p.border)),
             )
             .show(ctx, |ui| {
@@ -595,7 +595,15 @@ impl MainView {
                         }
                     });
                 });
-                ui.add_space(5.0);
+            });
+        TopBottomPanel::bottom("history-search")
+            .frame(
+                Frame::new()
+                    .fill(p.surface)
+                    .inner_margin(egui::Margin::symmetric(12, 9))
+                    .stroke(Stroke::new(1.0_f32, p.border)),
+            )
+            .show(ctx, |ui| {
                 let hint = self.tr("搜索剪贴板", "Search clipboard");
                 let response = ui.add_sized(
                     [ui.available_width(), 30.0],
