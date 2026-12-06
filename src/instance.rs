@@ -1,10 +1,10 @@
 use std::{io, ptr, thread, time::Duration};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE},
+    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND},
     System::Threading::CreateMutexW,
     UI::WindowsAndMessaging::{
-        FindWindowW, IsIconic, MB_ICONERROR, MB_ICONWARNING, MessageBoxW, SW_RESTORE, SW_SHOW,
-        SetForegroundWindow, ShowWindowAsync,
+        FindWindowW, GetWindowThreadProcessId, IsIconic, MB_ICONERROR, MB_ICONWARNING, MessageBoxW,
+        SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindowAsync,
     },
 };
 
@@ -79,5 +79,37 @@ pub fn show_warning(message: &str) {
             wide(TITLE).as_ptr(),
             MB_ICONWARNING,
         );
+    }
+}
+
+pub fn own_window() -> HWND {
+    let wnd = unsafe { FindWindowW(ptr::null(), wide(TITLE).as_ptr()) };
+    let mut pid = 0;
+    if !wnd.is_null() {
+        unsafe {
+            GetWindowThreadProcessId(wnd, &mut pid);
+        }
+    }
+    if pid == std::process::id() {
+        wnd
+    } else {
+        ptr::null_mut()
+    }
+}
+
+pub fn reveal_own_window() {
+    let window = own_window();
+    if !window.is_null() {
+        unsafe {
+            ShowWindowAsync(
+                window,
+                if IsIconic(window) != 0 {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                },
+            );
+            SetForegroundWindow(window);
+        }
     }
 }

@@ -2,9 +2,11 @@
 
 mod config;
 pub mod db;
+mod hotkey;
 mod instance;
 mod monitor;
 mod paste;
+mod system_settings;
 mod theme;
 mod ui;
 
@@ -25,7 +27,7 @@ fn run() -> config::Result<()> {
     let mut database = db::Database::open(&config.storage_dir)?;
     let removed = database.cleanup(config.retention_days, config.max_items)?;
     tracing::info!(removed, "startup cleanup finished");
-    let _cleanup = db::CleanupWorker::start(
+    let cleanup = db::CleanupWorker::start(
         config.storage_dir.clone(),
         config.retention_days,
         config.max_items,
@@ -63,9 +65,9 @@ fn run() -> config::Result<()> {
             theme::install_fonts(&cc.egui_ctx);
             let monitor = monitor::Monitor::start(&config, cc.egui_ctx.clone())
                 .map_err(|error| std::io::Error::other(error.to_string()))?;
-            Ok(Box::new(ui::MainView::new(
-                store, config, monitor, database, target,
-            )))
+            let mut view = ui::MainView::new(store, config, monitor, database, target);
+            view.attach_system(&cc.egui_ctx, cleanup)?;
+            Ok(Box::new(view))
         }),
     )?;
     Ok(())

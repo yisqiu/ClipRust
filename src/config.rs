@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use tracing_subscriber::{Layer, filter::Targets, layer::SubscriberExt, util::SubscriberInitExt};
 
 pub const DATABASE: &str = "clipboard.sqlite3";
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -118,7 +119,7 @@ impl Config {
             self.storage_dir = default_dir.to_path_buf();
             warnings.push("storage_dir was not absolute; restored default".into());
         }
-        if !valid_hotkey(&self.hotkey) {
+        if crate::hotkey::Shortcut::parse(&self.hotkey).is_none() {
             self.hotkey = "Alt+V".into();
             warnings.push("hotkey was invalid; restored Alt+V".into());
         }
@@ -143,32 +144,6 @@ impl Config {
         }
         warnings
     }
-}
-
-fn valid_hotkey(hotkey: &str) -> bool {
-    let mut parts: Vec<_> = hotkey.split('+').map(str::trim).collect();
-    let Some(key) = parts.pop() else { return false };
-    let key = key.to_ascii_uppercase();
-    let valid_key = (key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric())
-        || key
-            .strip_prefix('F')
-            .and_then(|digit| digit.parse::<u8>().ok())
-            .is_some_and(|n| (1..=24).contains(&n));
-    let mut modifiers = 0_u8;
-    for part in parts {
-        let bit = match part.to_ascii_lowercase().as_str() {
-            "alt" => 1,
-            "ctrl" => 2,
-            "shift" => 4,
-            "win" => 8,
-            _ => return false,
-        };
-        if modifiers & bit != 0 {
-            return false;
-        }
-        modifiers |= bit;
-    }
-    valid_key && modifiers != 0
 }
 
 pub struct Store {
@@ -201,13 +176,24 @@ impl Store {
         }
     }
 
+    pub fn defaults(&self) -> Config {
+        Config::defaults(self.default_dir.clone())
+    }
+
     pub fn initialize_log(&self) -> Result<()> {
         let dir = self.file.parent().expect("config has a parent");
         fs::create_dir_all(dir)?;
         let writer = tracing_appender::rolling::daily(dir, "cliprust.log");
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(writer)
+        let filter = Targets::new()
+            .with_default(tracing::Level::WARN)
+            .with_target("cliprust", tracing::Level::INFO);
+        tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(writer)
+                    .with_filter(filter),
+            )
             .try_init()
             .map_err(io::Error::other)?;
         Ok(())

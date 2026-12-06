@@ -1,9 +1,11 @@
+use super::settings::{Decision, Draft};
 use crate::{
     config::{Config, Language, Store, Window},
-    db::{Clip, Database, Filter},
+    db::{CleanupWorker, Clip, Database, Filter},
+    hotkey::{Hotkeys, Shortcut},
     monitor::Monitor,
-    paste,
-    theme::{ACCENT, Palette, icons},
+    paste, system_settings,
+    theme::{self, ACCENT, Palette, icons},
 };
 use eframe::egui::{
     self, Align, Align2, Button, CentralPanel, Context, FontId, Frame, Id, Key, Label, Layout,
@@ -44,7 +46,11 @@ pub struct MainView {
     store: Store,
     config: Config,
     current_window: Window,
-    _monitor: Option<Monitor>,
+    monitor: Option<Monitor>,
+    cleanup: Option<CleanupWorker>,
+    hotkeys: Option<Hotkeys>,
+    shortcut: Option<Shortcut>,
+    settings: Option<Draft>,
     db: Database,
     version: i64,
     next_check: Instant,
@@ -73,7 +79,11 @@ impl MainView {
             store,
             config,
             current_window,
-            _monitor: monitor,
+            monitor,
+            cleanup: None,
+            hotkeys: None,
+            shortcut: None,
+            settings: None,
             db,
             version: 0,
             next_check: Instant::now(),
@@ -90,6 +100,157 @@ impl MainView {
         };
         view.refresh(false);
         view
+    }
+
+    pub fn attach_system(&mut self, ctx: &Context, cleanup: CleanupWorker) -> std::io::Result<()> {
+        self.cleanup = Some(cleanup);
+        let hotkeys = Hotkeys::start(ctx.clone())?;
+        let requested = Shortcut::parse(&self.config.hotkey);
+        match hotkeys.configure(requested) {
+            Ok(()) => self.shortcut = requested,
+            Err(error) => {
+                tracing::warn!(%error, "startup hotkey unavailable");
+                self.status = Some(
+                    self.tr(
+                        "唤出快捷键被占用，请在设置中更换",
+                        "Show shortcut unavailable; change it in Settings",
+                    )
+                    .into(),
+                );
+            }
+        }
+        self.hotkeys = Some(hotkeys);
+        Ok(())
+    }
+
+    fn open_settings(&mut self) {
+        self.settings = Some(Draft::new(self.config.clone()));
+    }
+
+    fn settings_view(&mut self, ctx: &Context) {
+        let Some(draft) = self.settings.as_mut() else {
+            return;
+        };
+        match draft.render(ctx, self.config.language) {
+            Some(Decision::Close) => self.settings = None,
+            Some(Decision::Reset) => {
+                let mut defaults = self.store.defaults();
+                defaults.window = self.current_window;
+                self.settings = Some(Draft::new(defaults));
+            }
+            Some(Decision::Save) => {
+                if let Some(next) = draft.validated() {
+                    match self.apply_config(ctx, next) {
+                        Ok(()) => self.settings = None,
+                        Err(error) => {
+                            if let Some(draft) = self.settings.as_mut() {
+                                draft.error = Some(error);
+                            }
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn apply_config(&mut self, ctx: &Context, mut next: Config) -> Result<(), String> {
+        let old = self.config.clone();
+        let storage_changed = old.storage_dir != next.storage_dir;
+        next.window = self.current_window;
+        let previous_shortcut = self.shortcut;
+        let shortcut_changed = Shortcut::parse(&old.hotkey) != Shortcut::parse(&next.hotkey);
+        if shortcut_changed {
+            let requested = Shortcut::parse(&next.hotkey);
+            let Some(hotkeys) = &self.hotkeys else {
+                return Err(self
+                    .tr("快捷键服务尚未就绪", "Shortcut service is unavailable")
+                    .to_owned());
+            };
+            hotkeys.configure(requested).map_err(|error| {
+                format!(
+                    "{}: {error}",
+                    self.tr(
+                        "快捷键不可用，请选择其他组合",
+                        "Shortcut unavailable. Choose a different combination"
+                    )
+                )
+            })?;
+            self.shortcut = requested;
+        }
+        let autostart_changed = old.autostart != next.autostart;
+        if autostart_changed && let Err(error) = system_settings::set_autostart(next.autostart) {
+            self.restore_shortcut(previous_shortcut);
+            return Err(format!(
+                "{}: {error}",
+                self.tr("开机自启更新失败", "Unable to update launch at sign-in")
+            ));
+        }
+        // Drain pending writes before copying a database to another directory.
+        self.monitor = None;
+        self.cleanup = None;
+        if let Err(error) = self.store.save(next.clone()) {
+            self.restore_shortcut(previous_shortcut);
+            if autostart_changed
+                && let Err(rollback) = system_settings::set_autostart(old.autostart)
+            {
+                tracing::error!(%rollback,"could not restore autostart");
+            }
+            if let Err(restart) = self.restart_services(ctx) {
+                tracing::error!(%restart,"could not restart previous services");
+            }
+            return Err(format!(
+                "{}: {error}",
+                self.tr("设置未保存", "Settings were not saved")
+            ));
+        }
+        self.config = next;
+        theme::apply(ctx, self.config.theme);
+        if storage_changed {
+            self.db = Database::open(&self.config.storage_dir).map_err(|error| {
+                format!(
+                    "{}: {error}",
+                    self.tr(
+                        "设置已保存，数据库重新打开失败",
+                        "Saved, but unable to reopen the database"
+                    )
+                )
+            })?;
+        }
+        self.restart_services(ctx).map_err(|error| {
+            format!(
+                "{}: {error}",
+                self.tr(
+                    "设置已保存，部分服务启动失败",
+                    "Saved, but a background service could not start"
+                )
+            )
+        })?;
+        self.status = Some(self.tr("设置已保存", "Settings saved").into());
+        self.version = self.db.data_version().unwrap_or_default();
+        self.refresh(true);
+        Ok(())
+    }
+
+    fn restart_services(&mut self, ctx: &Context) -> crate::config::Result<()> {
+        self.cleanup = Some(CleanupWorker::start(
+            self.config.storage_dir.clone(),
+            self.config.retention_days,
+            self.config.max_items,
+        )?);
+        self.monitor = Monitor::start(&self.config, ctx.clone())?;
+        Ok(())
+    }
+
+    fn restore_shortcut(&mut self, previous: Option<Shortcut>) {
+        if self.shortcut != previous
+            && let Some(keys) = &self.hotkeys
+        {
+            match keys.configure(previous) {
+                Ok(()) => self.shortcut = previous,
+                Err(error) => tracing::error!(%error,"could not restore previous global shortcut"),
+            }
+        }
     }
 
     fn tr<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
@@ -252,11 +413,24 @@ impl MainView {
                             self.refresh(true);
                         }
                     }
-                    if let Some(status) = &self.status {
-                        ui.add(
-                            Label::new(RichText::new(status).size(12.0).color(p.muted)).truncate(),
-                        );
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let gear =
+                            Button::new(RichText::new("\u{e713}").font(FontId::new(14.0, icons())))
+                                .frame(false);
+                        if ui
+                            .add(gear)
+                            .on_hover_text(self.tr("设置", "Settings"))
+                            .clicked()
+                        {
+                            self.open_settings();
+                        }
+                        if let Some(status) = &self.status {
+                            ui.add(
+                                Label::new(RichText::new(status).size(12.0).color(p.muted))
+                                    .truncate(),
+                            );
+                        }
+                    });
                 });
                 ui.add_space(5.0);
                 let hint = self.tr("搜索剪贴板", "Search clipboard");
@@ -370,6 +544,14 @@ impl MainView {
 impl eframe::App for MainView {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.remember_window(ctx);
+        if let Some(target) = self.hotkeys.as_ref().and_then(Hotkeys::previous_target) {
+            self.target = target;
+            ctx.memory_mut(|mem| mem.request_focus(Id::new(SEARCH)));
+        }
+        if self.settings.is_some() {
+            self.settings_view(ctx);
+            return;
+        }
         if let Some(target) = paste::previous_window() {
             self.target = Some(target);
         }
