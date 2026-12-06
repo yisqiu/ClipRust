@@ -180,7 +180,10 @@ impl Hotkeys {
                             crate::diagnostics::event("hotkey_show");
                             let target = paste::previous_window();
                             let invocation = match instance::toggle_from_hotkey() {
-                                instance::Toggle::Show => Invocation::Show(target),
+                                instance::Toggle::Show => {
+                                    crate::diagnostics::event("window_summoned_hotkey");
+                                    Invocation::Show(target)
+                                }
                                 instance::Toggle::Hide => {
                                     crate::diagnostics::event("window_hidden_hotkey");
                                     Invocation::Hide

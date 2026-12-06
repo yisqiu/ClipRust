@@ -14,7 +14,7 @@ use windows_sys::Win32::{
         MB_ICONERROR, MB_ICONWARNING, MessageBoxW, PostMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
         SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
         SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WM_PAINT,
-        WS_EX_NOACTIVATE,
+        WS_EX_NOACTIVATE, WS_EX_TOPMOST,
     },
 };
 
@@ -228,18 +228,25 @@ pub enum Toggle {
     KeepPinned,
 }
 
-fn toggle_action(visible: bool, pinned: bool) -> Toggle {
-    match (visible, pinned) {
-        (false, _) => Toggle::Show,
-        (true, false) => Toggle::Hide,
-        (true, true) => Toggle::KeepPinned,
+fn toggle_action(visible: bool, pinned: bool, presented: bool) -> Toggle {
+    match (visible, pinned, presented) {
+        (false, _, _) | (true, _, false) => Toggle::Show,
+        (true, false, true) => Toggle::Hide,
+        (true, true, true) => Toggle::KeepPinned,
     }
 }
 
 pub fn toggle_from_hotkey() -> Toggle {
     let window = own_window();
     let visible = !window.is_null() && unsafe { IsWindowVisible(window) } != 0;
-    let action = toggle_action(visible, is_pinned());
+    // A window can already be visible to Win32 while buried behind another
+    // app (for example after closing Settings). Treat that press as a summon.
+    let presented = visible
+        && unsafe {
+            GetForegroundWindow() == window
+                || (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST as isize) != 0
+        };
+    let action = toggle_action(visible, is_pinned(), presented);
     match action {
         Toggle::Show => summon_own_window(),
         Toggle::Hide => hide_own_window(),
@@ -322,8 +329,9 @@ mod tests {
 
     #[test]
     fn hotkey_uses_visibility_not_focus_and_respects_pin() {
-        assert_eq!(toggle_action(false, false), Toggle::Show);
-        assert_eq!(toggle_action(true, false), Toggle::Hide);
-        assert_eq!(toggle_action(true, true), Toggle::KeepPinned);
+        assert_eq!(toggle_action(false, false, false), Toggle::Show);
+        assert_eq!(toggle_action(true, false, true), Toggle::Hide);
+        assert_eq!(toggle_action(true, true, true), Toggle::KeepPinned);
+        assert_eq!(toggle_action(true, false, false), Toggle::Show);
     }
 }

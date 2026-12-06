@@ -117,7 +117,7 @@ impl Draft {
             return Some(Decision::Close);
         }
 
-        TopBottomPanel::top("settings-head").show(ctx, |ui| {
+        let header = TopBottomPanel::top("settings-head").show(ctx, |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .button("×")
@@ -128,9 +128,19 @@ impl Draft {
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.heading(tr("设置", "Settings"));
+                    ui.weak(concat!("v", env!("CARGO_PKG_VERSION")));
                 });
             });
         });
+        if ctx.input(|input| {
+            input.pointer.secondary_clicked()
+                && input
+                    .pointer
+                    .interact_pos()
+                    .is_some_and(|pos| header.response.rect.contains(pos))
+        }) {
+            super::window_frame::toggle_width(crate::instance::own_window());
+        }
         TopBottomPanel::bottom("settings-actions").show(ctx, |ui| {
             if let Some(error) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, error);

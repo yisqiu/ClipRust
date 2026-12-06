@@ -6,19 +6,21 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Graphics::Gdi::ClientToScreen,
+    Graphics::Gdi::{
+        ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    },
     UI::{
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT,
-            HTTOP, HTTOPLEFT, HTTOPRIGHT, IsWindowVisible, IsZoomed, KillTimer, MA_NOACTIVATE,
-            STYLESTRUCT, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowPos,
-            WINDOWPOS, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-            WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SHOWWINDOW,
-            WM_STYLECHANGING, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
-            WS_EX_NOACTIVATE,
+            GWL_EXSTYLE, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT,
+            HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsWindowVisible, IsZoomed, KillTimer,
+            MA_NOACTIVATE, STYLESTRUCT, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer,
+            SetWindowPos, WINDOWPOS, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONUP,
+            WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+            WM_NCRBUTTONUP, WM_SHOWWINDOW, WM_STYLECHANGING, WM_TIMER, WM_WINDOWPOSCHANGED,
+            WM_WINDOWPOSCHANGING, WS_EX_NOACTIVATE,
         },
     },
 };
@@ -94,6 +96,66 @@ mod working_set {
                 tracing::warn!(error = %std::io::Error::last_os_error(), "working set trim failed");
             }
         }
+    }
+}
+
+thread_local! {
+    static RESTORE_WIDTH: Cell<Option<(i32, u32)>> = const { Cell::new(None) };
+}
+
+fn width_target(left: i32, current: i32, requested: i32, work: RECT) -> (i32, i32) {
+    let width = requested.max(1).min((work.right - work.left).max(1));
+    (
+        left.min(work.right - width).max(work.left),
+        if current > 0 { width } else { 1 },
+    )
+}
+
+pub fn toggle_width(hwnd: HWND) {
+    if hwnd.is_null() || unsafe { IsZoomed(hwnd) } != 0 {
+        return;
+    }
+    let mut rect = RECT::default();
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if monitor.is_null()
+        || unsafe {
+            GetWindowRect(hwnd, &mut rect) == 0 || GetMonitorInfoW(monitor, &mut info) == 0
+        }
+    {
+        return;
+    }
+    let original = RESTORE_WIDTH.get();
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let width = rect.right - rect.left;
+    let requested = original.map_or_else(
+        || width.saturating_mul(2),
+        |(prior, prior_dpi)| {
+            ((i64::from(prior) * i64::from(dpi) + i64::from(prior_dpi) / 2) / i64::from(prior_dpi))
+                as i32
+        },
+    );
+    let (left, target) = width_target(rect.left, width, requested, info.rcWork);
+    if unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            left,
+            rect.top,
+            target,
+            rect.bottom - rect.top,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        )
+    } != 0
+    {
+        RESTORE_WIDTH.set(if original.is_some() {
+            None
+        } else {
+            Some((width, dpi))
+        });
     }
 }
 
@@ -212,6 +274,10 @@ unsafe extern "system" fn resize_proc(
             working_set::hidden(hwnd);
             clear_timer(hwnd);
             instance::post_ui_frame(hwnd);
+        }
+        WM_NCRBUTTONUP if w == HTCAPTION as WPARAM => {
+            toggle_width(hwnd);
+            return 0;
         }
         WM_MOUSEACTIVATE if instance::is_passive() => return MA_NOACTIVATE as LRESULT,
         WM_STYLECHANGING if instance::is_passive() && w as i32 == GWL_EXSTYLE && l != 0 => {

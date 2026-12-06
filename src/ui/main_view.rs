@@ -801,7 +801,7 @@ impl MainView {
     }
     fn render(&mut self, ctx: &Context) {
         let p = Palette::new(self.config.theme);
-        TopBottomPanel::top("history-toolbar")
+        let toolbar = TopBottomPanel::top("history-toolbar")
             .frame(
                 Frame::new()
                     .fill(p.surface)
@@ -882,6 +882,15 @@ impl MainView {
                     });
                 });
             });
+        if ctx.input(|input| {
+            input.pointer.secondary_clicked()
+                && input
+                    .pointer
+                    .interact_pos()
+                    .is_some_and(|pos| toolbar.response.rect.contains(pos))
+        }) {
+            super::window_frame::toggle_width(crate::instance::own_window());
+        }
         TopBottomPanel::bottom("history-search")
             .frame(
                 Frame::new()
@@ -1081,6 +1090,9 @@ impl eframe::App for MainView {
         self.tray_actions(ctx);
         match self.hotkeys.as_ref().and_then(Hotkeys::invocation) {
             Some(Invocation::Show(target)) => {
+                // A focus-lost event from the preceding search/settings frame
+                // must not dismiss a newly summoned non-activating popup.
+                self.was_focused = false;
                 self.target = target;
                 self.show_passive(ctx);
             }
