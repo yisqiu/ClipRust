@@ -33,8 +33,8 @@ use windows_sys::Win32::{
     },
 };
 
-const UNICODE_TEXT: u32 = 13;
-const SELF_WRITE: &str = "ClipRust.OwnClipboardWrite";
+pub(crate) const UNICODE_TEXT: u32 = 13;
+pub(crate) const OWN_WRITE_FORMAT: &str = "ClipRust.OwnClipboardWrite";
 
 struct Formats {
     excluded: u32,
@@ -47,7 +47,7 @@ impl Formats {
         Ok(Self {
             excluded: register_format("ExcludeClipboardContentFromMonitorProcessing")?,
             history: register_format("CanIncludeInClipboardHistory")?,
-            own: register_format(SELF_WRITE)?,
+            own: register_format(OWN_WRITE_FORMAT)?,
         })
     }
 }
@@ -256,9 +256,9 @@ impl Drop for Listener {
     }
 }
 
-struct Clipboard;
+pub(crate) struct Clipboard;
 impl Clipboard {
-    fn open(window: HWND) -> io::Result<Self> {
+    pub(crate) fn open(window: HWND) -> io::Result<Self> {
         // One initial attempt and up to five 30 ms retries.
         for attempt in 0..=5 {
             if unsafe { OpenClipboard(window) } != 0 {

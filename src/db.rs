@@ -107,7 +107,26 @@ impl Database {
         Ok(id)
     }
 
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .pragma_query_value(None, "data_version", |r| r.get(0))?)
+    }
+
+    pub fn search_previews(&self, query: &str, filter: Filter) -> Result<Vec<Clip>> {
+        self.search_with_projection(query, filter, "substr(content,1,280)")
+    }
+
     pub fn search(&self, query: &str, filter: Filter) -> Result<Vec<Clip>> {
+        self.search_with_projection(query, filter, "content")
+    }
+
+    fn search_with_projection(
+        &self,
+        query: &str,
+        filter: Filter,
+        projection: &str,
+    ) -> Result<Vec<Clip>> {
         let pattern = format!(
             "%{}%",
             query
@@ -121,7 +140,7 @@ impl Database {
             Filter::Pinned => " AND pinned=1",
         };
         let sql = format!(
-            "SELECT id,content,source_app,char_count,created_at,last_used_at,copy_count,favorite,pinned,pinned_at
+            "SELECT id,{projection},source_app,char_count,created_at,last_used_at,copy_count,favorite,pinned,pinned_at
              FROM clips WHERE (?1 IS NULL OR content LIKE ?1 ESCAPE '\\'){predicate}
              ORDER BY pinned DESC,last_used_at DESC,id DESC"
         );

@@ -1,28 +1,346 @@
-use crate::config::{Config, Store, Window};
-use crate::monitor::Monitor;
-use eframe::egui::{CentralPanel, Context};
+use crate::{
+    config::{Config, Language, Store, Window},
+    db::{Clip, Database, Filter},
+    monitor::Monitor,
+    paste,
+    theme::{ACCENT, Palette, icons},
+};
+use eframe::egui::{
+    self, Align, Align2, Button, CentralPanel, Context, FontId, Frame, Id, Key, Label, Layout,
+    Modifiers, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TopBottomPanel, Ui,
+    ViewportCommand, pos2, vec2,
+};
+use std::{
+    ops::Range,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const ROW: f32 = 35.0;
+const DEBOUNCE: Duration = Duration::from_millis(150);
+const DB_CHECK: Duration = Duration::from_millis(160);
+const SEARCH: &str = "cliprust-search";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Command {
+    Search,
+    Previous,
+    Next,
+    Enter,
+    Hide,
+    Delete,
+    Favorite,
+    Pin,
+}
+#[derive(Clone, Copy)]
+enum RowAction {
+    Copy,
+    Insert,
+    Favorite,
+    Pin,
+    Delete,
+}
 
 pub struct MainView {
     store: Store,
     config: Config,
     current_window: Window,
     _monitor: Option<Monitor>,
+    db: Database,
+    version: i64,
+    next_check: Instant,
+    rows: Vec<Clip>,
+    filter: Filter,
+    query: String,
+    effective_query: String,
+    debounce: Option<Instant>,
+    selected: Option<i64>,
+    visible: Range<usize>,
+    scroll_next: Option<f32>,
+    target: Option<paste::Target>,
+    status: Option<String>,
 }
 
 impl MainView {
-    pub fn new(store: Store, config: Config, monitor: Option<Monitor>) -> Self {
+    pub fn new(
+        store: Store,
+        config: Config,
+        monitor: Option<Monitor>,
+        db: Database,
+        target: Option<paste::Target>,
+    ) -> Self {
         let current_window = config.window;
-        Self {
+        let mut view = Self {
             store,
             config,
             current_window,
             _monitor: monitor,
+            db,
+            version: 0,
+            next_check: Instant::now(),
+            rows: Vec::new(),
+            filter: Filter::All,
+            query: String::new(),
+            effective_query: String::new(),
+            debounce: None,
+            selected: None,
+            visible: 0..0,
+            scroll_next: None,
+            target,
+            status: None,
+        };
+        view.refresh(false);
+        view
+    }
+
+    fn tr<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
+        tr(self.config.language, zh, en)
+    }
+
+    fn refresh(&mut self, reset: bool) {
+        match self.db.search_previews(&self.effective_query, self.filter) {
+            Ok(rows) => {
+                let old_index = self.selected_index().unwrap_or(0);
+                self.rows = rows;
+                if reset {
+                    self.selected = self.rows.first().map(|row| row.id);
+                    self.scroll_next = Some(0.0);
+                } else if self.selected_index().is_none() {
+                    self.selected = self
+                        .rows
+                        .get(old_index.min(self.rows.len().saturating_sub(1)))
+                        .map(|row| row.id);
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, "history query failed");
+                self.status = Some(self.tr("读取历史失败", "Unable to load history").into());
+            }
         }
     }
-}
 
-impl eframe::App for MainView {
-    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+    fn selected_index(&self) -> Option<usize> {
+        let id = self.selected?;
+        self.rows.iter().position(|row| row.id == id)
+    }
+
+    fn move_selection(&mut self, down: bool) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let next = match self.selected_index() {
+            Some(i) if down => (i + 1).min(self.rows.len() - 1),
+            Some(i) => i.saturating_sub(1),
+            None => 0,
+        };
+        self.selected = Some(self.rows[next].id);
+        if !self.visible.contains(&next) {
+            let first = if next >= self.visible.end {
+                next.saturating_sub(self.visible.len().saturating_sub(2))
+            } else {
+                next
+            };
+            self.scroll_next = Some(first as f32 * ROW);
+        }
+    }
+
+    fn execute(&mut self, id: i64, action: RowAction) {
+        let Some(row) = self.rows.iter().find(|row| row.id == id) else {
+            return;
+        };
+        self.status = None;
+        let result = match action {
+            RowAction::Favorite => self.db.set_favorite(id, !row.favorite),
+            RowAction::Pin => self.db.set_pinned(id, !row.pinned),
+            RowAction::Delete => self.db.delete(id),
+            RowAction::Copy | RowAction::Insert => {
+                self.reuse(id, matches!(action, RowAction::Insert))
+            }
+        };
+        if let Err(error) = result {
+            tracing::error!(%error, "history action failed");
+            self.status = Some(
+                self.tr("操作失败，请重试", "Action failed. Try again.")
+                    .into(),
+            );
+        }
+        self.refresh(false);
+    }
+
+    fn reuse(&mut self, id: i64, insert: bool) -> crate::config::Result<()> {
+        if let Some(text) = self.db.content(id)? {
+            paste::copy(&text)?;
+            self.db.touch(id)?;
+            if insert && self.config.auto_paste {
+                if !paste::paste_to(self.target) {
+                    self.status = Some(
+                        self.tr("已复制，请按 Ctrl+V 粘贴", "Copied. Press Ctrl+V to paste.")
+                            .into(),
+                    );
+                }
+            } else {
+                self.status = Some(self.tr("已复制", "Copied").into());
+            }
+        }
+        Ok(())
+    }
+
+    fn commands(&mut self, ctx: &Context) {
+        for command in keys(ctx) {
+            match command {
+                Command::Search => ctx.memory_mut(|mem| mem.request_focus(Id::new(SEARCH))),
+                Command::Previous => self.move_selection(false),
+                Command::Next => self.move_selection(true),
+                Command::Hide => ctx.send_viewport_cmd(ViewportCommand::Visible(false)),
+                command => {
+                    if let Some(id) = self.selected {
+                        self.execute(
+                            id,
+                            match command {
+                                Command::Enter => RowAction::Insert,
+                                Command::Delete => RowAction::Delete,
+                                Command::Favorite => RowAction::Favorite,
+                                Command::Pin => RowAction::Pin,
+                                _ => unreachable!(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn render(&mut self, ctx: &Context) {
+        let p = Palette::new(self.config.theme);
+        TopBottomPanel::top("history-header")
+            .exact_height(43.0)
+            .frame(
+                Frame::new()
+                    .fill(p.surface)
+                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .stroke(Stroke::new(1.0_f32, p.border)),
+            )
+            .show(ctx, |ui| {
+                let title = if self.config.language == Language::Chinese {
+                    format!("共 {} 条", self.rows.len())
+                } else {
+                    format!("{} clips", self.rows.len())
+                };
+                ui.label(RichText::new(title).size(14.0).color(p.muted));
+            });
+        TopBottomPanel::bottom("history-footer")
+            .frame(
+                Frame::new()
+                    .fill(p.surface)
+                    .inner_margin(egui::Margin::symmetric(12, 9))
+                    .stroke(Stroke::new(1.0_f32, p.border)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    for (filter, label) in [
+                        (Filter::All, self.tr("全部", "All")),
+                        (Filter::Favorites, self.tr("收藏", "Favorites")),
+                        (Filter::Pinned, self.tr("置顶", "Pinned")),
+                    ] {
+                        if ui
+                            .add(Button::selectable(
+                                self.filter == filter,
+                                RichText::new(label).size(13.0),
+                            ))
+                            .clicked()
+                        {
+                            self.filter = filter;
+                            self.refresh(true);
+                        }
+                    }
+                    if let Some(status) = &self.status {
+                        ui.add(
+                            Label::new(RichText::new(status).size(12.0).color(p.muted)).truncate(),
+                        );
+                    }
+                });
+                ui.add_space(5.0);
+                let hint = self.tr("搜索剪贴板", "Search clipboard");
+                let response = ui.add_sized(
+                    [ui.available_width(), 30.0],
+                    TextEdit::singleline(&mut self.query)
+                        .id(Id::new(SEARCH))
+                        .hint_text(hint)
+                        .font(FontId::proportional(14.0)),
+                );
+                if response.changed() {
+                    self.debounce = Some(Instant::now() + DEBOUNCE);
+                    ctx.request_repaint_after(DEBOUNCE);
+                }
+            });
+        CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(p.surface)
+                    .inner_margin(egui::Margin::symmetric(6, 4)),
+            )
+            .show(ctx, |ui| {
+                if self.rows.is_empty() {
+                    ui.centered_and_justified(|ui| {
+                        let message = if !self.effective_query.is_empty() {
+                            self.tr("没有匹配的记录", "No matching clips")
+                        } else if self.filter == Filter::Favorites {
+                            self.tr("暂无收藏", "No favorites yet")
+                        } else if self.filter == Filter::Pinned {
+                            self.tr("暂无置顶记录", "No pinned clips")
+                        } else if self.config.listen_enabled {
+                            self.tr(
+                                "复制文本后，记录会显示在这里",
+                                "Copied text will appear here",
+                            )
+                        } else {
+                            self.tr("剪贴板监听已暂停", "Clipboard monitoring is paused")
+                        };
+                        ui.label(RichText::new(message).color(p.muted));
+                    });
+                    return;
+                }
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut area = ScrollArea::vertical()
+                    .id_salt("history-rows")
+                    .auto_shrink([false, false]);
+                if let Some(offset) = self.scroll_next.take() {
+                    area = area.vertical_scroll_offset(offset);
+                }
+                let mut action = None;
+                let mut clicked = None;
+                area.show_rows(ui, ROW, self.rows.len(), |ui, range| {
+                    self.visible = range.clone();
+                    for index in range {
+                        let row = &self.rows[index];
+                        let chosen = self.selected == Some(row.id);
+                        let (hit, event) =
+                            render_row(ui, row, index, chosen, &p, self.config.language);
+                        if hit {
+                            clicked = Some(row.id);
+                        }
+                        if let Some(event) = event {
+                            action = Some((row.id, event));
+                        }
+                    }
+                });
+                if let Some(id) = clicked {
+                    self.selected = Some(id);
+                }
+                if let Some((id, action)) = action {
+                    self.selected = Some(id);
+                    self.execute(id, action);
+                }
+            });
+        let stroke = Stroke::new(1.0_f32, p.border);
+        let screen = ctx.content_rect();
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            Id::new("window-edge"),
+        ))
+        .rect_stroke(screen, 0.0, stroke, StrokeKind::Inside);
+    }
+
+    fn remember_window(&mut self, ctx: &Context) {
         ctx.input(|input| {
             let window = input.viewport();
             if window.minimized == Some(true)
@@ -33,20 +351,46 @@ impl eframe::App for MainView {
             }
             if let Some(rect) = window
                 .inner_rect
-                .filter(|rect| rect.width() >= 320.0 && rect.height() >= 300.0)
+                .filter(|r| r.width() >= 320.0 && r.height() >= 300.0)
             {
                 self.current_window.width = rect.width();
                 self.current_window.height = rect.height();
             }
             if let Some(rect) = window
                 .outer_rect
-                .filter(|rect| rect.min.x > -32_000.0 && rect.min.y > -32_000.0)
+                .filter(|r| r.min.x > -32000.0 && r.min.y > -32000.0)
             {
                 self.current_window.x = Some(rect.min.x);
                 self.current_window.y = Some(rect.min.y);
             }
         });
-        CentralPanel::default().show(ctx, |_| {});
+    }
+}
+
+impl eframe::App for MainView {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.remember_window(ctx);
+        if let Some(target) = paste::previous_window() {
+            self.target = Some(target);
+        }
+        let now = Instant::now();
+        if self.debounce.is_some_and(|at| now >= at) {
+            self.debounce = None;
+            self.effective_query = self.query.clone();
+            self.refresh(true);
+        }
+        if now >= self.next_check {
+            self.next_check = now + DB_CHECK;
+            if let Ok(version) = self.db.data_version()
+                && version != self.version
+            {
+                self.version = version;
+                self.refresh(false);
+            }
+        }
+        ctx.request_repaint_after(self.next_check.saturating_duration_since(now));
+        self.commands(ctx);
+        self.render(ctx);
     }
 
     fn on_exit(&mut self) {
@@ -55,7 +399,291 @@ impl eframe::App for MainView {
         }
         self.config.window = self.current_window;
         if let Err(error) = self.store.save(self.config.clone()) {
-            tracing::error!(%error, "could not save window geometry");
+            tracing::error!(%error,"could not save window geometry");
         }
+    }
+}
+
+fn keys(ctx: &Context) -> Vec<Command> {
+    ctx.input_mut(|input| {
+        [
+            (Modifiers::CTRL, Key::F, Command::Search),
+            (Modifiers::NONE, Key::ArrowUp, Command::Previous),
+            (Modifiers::NONE, Key::ArrowDown, Command::Next),
+            (Modifiers::NONE, Key::Enter, Command::Enter),
+            (Modifiers::NONE, Key::Escape, Command::Hide),
+            (Modifiers::NONE, Key::Delete, Command::Delete),
+            (Modifiers::CTRL, Key::D, Command::Favorite),
+            (Modifiers::CTRL, Key::P, Command::Pin),
+        ]
+        .into_iter()
+        .filter_map(|(modifiers, key, command)| {
+            input.consume_key(modifiers, key).then_some(command)
+        })
+        .collect()
+    })
+}
+
+fn render_row(
+    ui: &mut Ui,
+    row: &Clip,
+    index: usize,
+    selected: bool,
+    p: &Palette,
+    language: Language,
+) -> (bool, Option<RowAction>) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+    let state = ui.interact(rect, Id::new(("clip", row.id)), Sense::click());
+    let hovered = ui
+        .ctx()
+        .pointer_hover_pos()
+        .is_some_and(|pos| rect.contains(pos));
+    let painter = ui.painter();
+    if selected || hovered {
+        painter.rect_filled(
+            rect.shrink2(vec2(1.0, 1.0)),
+            5,
+            if selected { p.selected } else { p.hover },
+        );
+    }
+    if selected {
+        let stripe = Rect::from_min_size(
+            pos2(rect.left() + 1.0, rect.top() + 7.0),
+            vec2(3.0, ROW - 14.0),
+        );
+        painter.rect_filled(stripe, 1, ACCENT);
+    }
+    painter.hline(
+        (rect.left() + 8.0)..=(rect.right() - 8.0),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0_f32, p.border),
+    );
+    painter.text(
+        pos2(rect.left() + 13.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        index + 1,
+        FontId::monospace(10.0),
+        p.muted,
+    );
+    let badge = Rect::from_center_size(pos2(rect.left() + 51.0, rect.center().y), vec2(21.0, 20.0));
+    painter.rect_filled(badge, 4, p.hover);
+    let symbol = if row.pinned {
+        "\u{e718}"
+    } else if row.favorite {
+        "\u{e735}"
+    } else {
+        "\u{e8a5}"
+    };
+    painter.text(
+        badge.center(),
+        Align2::CENTER_CENTER,
+        symbol,
+        FontId::new(11.0, icons()),
+        if row.pinned || row.favorite {
+            ACCENT
+        } else {
+            p.muted
+        },
+    );
+    let tail = if hovered {
+        104.0
+    } else {
+        (rect.width() * 0.29).clamp(67.0, 143.0)
+    };
+    let content = Rect::from_min_max(
+        pos2(rect.left() + 69.0, rect.top() + 1.0),
+        pos2(
+            (rect.right() - tail - 8.0).max(rect.left() + 70.0),
+            rect.bottom() - 1.0,
+        ),
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(content)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.add(
+                Label::new(RichText::new(preview(&row.content)).size(14.0).color(p.ink))
+                    .truncate()
+                    .sense(Sense::hover()),
+            );
+        },
+    );
+    let mut action = state.double_clicked().then_some(RowAction::Insert);
+    if hovered {
+        for (slot, (glyph, hint, event)) in [
+            ("\u{e8c8}", tr(language, "复制", "Copy"), RowAction::Copy),
+            (
+                if row.favorite { "\u{e735}" } else { "\u{e734}" },
+                tr(language, "收藏", "Favorite"),
+                RowAction::Favorite,
+            ),
+            ("\u{e718}", tr(language, "置顶", "Pin"), RowAction::Pin),
+            (
+                "\u{e74d}",
+                tr(language, "删除", "Delete"),
+                RowAction::Delete,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let area = Rect::from_min_size(
+                pos2(rect.right() - 103.0 + slot as f32 * 24.0, rect.top() + 5.0),
+                vec2(23.0, 25.0),
+            );
+            let b = ui
+                .put(
+                    area,
+                    Button::new(RichText::new(glyph).font(FontId::new(12.0, icons()))).frame(false),
+                )
+                .on_hover_text(hint);
+            if b.clicked() {
+                action = Some(event);
+            }
+        }
+    } else {
+        let meta = Rect::from_min_max(
+            pos2(rect.right() - tail, rect.top() + 1.0),
+            pos2(rect.right() - 8.0, rect.bottom() - 1.0),
+        );
+        let when = relative_time(row.last_used_at, language);
+        let text = if row.source_app.is_empty() {
+            when
+        } else {
+            format!("{} · {when}", row.source_app)
+        };
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(meta)
+                .layout(Layout::right_to_left(Align::Center)),
+            |ui| {
+                ui.add(Label::new(RichText::new(&text).size(11.0).color(p.muted)).truncate())
+                    .on_hover_text(&text);
+            },
+        );
+    }
+    (state.clicked(), action)
+}
+
+fn preview(text: &str) -> String {
+    let mut flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        flat.push('·');
+    }
+    flat
+}
+
+fn relative_time(ms: i64, lang: Language) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    let seconds = now.saturating_sub(ms).max(0) / 1000;
+    if seconds < 60 {
+        tr(lang, "刚刚", "Now").into()
+    } else if seconds < 3600 {
+        format!("{}{}", seconds / 60, tr(lang, " 分钟前", "m ago"))
+    } else if seconds < 86_400 {
+        format!("{}{}", seconds / 3600, tr(lang, " 小时前", "h ago"))
+    } else {
+        format!("{}{}", seconds / 86_400, tr(lang, " 天前", "d ago"))
+    }
+}
+
+fn tr<'a>(lang: Language, zh: &'a str, en: &'a str) -> &'a str {
+    if lang == Language::Chinese { zh } else { en }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_shortcuts_dispatch() {
+        let ctx = Context::default();
+        for (key, modifiers, expected) in [
+            (Key::F, Modifiers::CTRL, Command::Search),
+            (Key::ArrowUp, Modifiers::NONE, Command::Previous),
+            (Key::ArrowDown, Modifiers::NONE, Command::Next),
+            (Key::Enter, Modifiers::NONE, Command::Enter),
+            (Key::Escape, Modifiers::NONE, Command::Hide),
+            (Key::Delete, Modifiers::NONE, Command::Delete),
+            (Key::D, Modifiers::CTRL, Command::Favorite),
+            (Key::P, Modifiers::CTRL, Command::Pin),
+        ] {
+            let input = egui::RawInput {
+                modifiers,
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| assert_eq!(keys(ctx), [expected]));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the isolated clipboard fixture"]
+    fn enter_with_auto_paste_off_copies_full_unicode() {
+        assert_eq!(std::env::var("CLIPRUST_ISOLATED_TEST").as_deref(), Ok("1"));
+        let fixture = tempfile::tempdir().unwrap();
+        let db = Database::open(fixture.path()).unwrap();
+        let text = "第一行 😀\r\nSecond line";
+        let id = db.capture(text, "fixture").unwrap();
+        let mut config = Config::defaults(fixture.path().to_path_buf());
+        config.auto_paste = false;
+        let mut view = MainView::new(Store::system().unwrap(), config, None, db, None);
+        let ctx = Context::default();
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| view.commands(ctx));
+        assert_eq!(view.status.as_deref(), Some("已复制"));
+        assert_eq!(view.db.content(id).unwrap().as_deref(), Some(text));
+        assert!(view.rows[0].last_used_at > view.rows[0].created_at);
+        paste::tests::assert_clipboard(text);
+    }
+
+    #[test]
+    fn render_5000_rows_builds_only_visible_rows() {
+        let fixture = tempfile::tempdir().unwrap();
+        let db = Database::open(fixture.path()).unwrap();
+        for index in 0..5000 {
+            db.capture(&format!("Synthetic record {index:04}"), "fixture")
+                .unwrap();
+        }
+        let config = Config::defaults(fixture.path().to_path_buf());
+        let mut view = MainView::new(Store::system().unwrap(), config, None, db, None);
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(480.0, 560.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(frame(), |ctx| view.render(ctx));
+        assert_eq!(view.rows.len(), 5000);
+        assert_eq!(view.visible.start, 0);
+        assert!(view.visible.len() < 20);
+        view.scroll_next = Some(ROW * 2500.0);
+        let _ = ctx.run(frame(), |ctx| view.render(ctx));
+        assert!(view.visible.start >= 2499 && view.visible.len() < 20);
+    }
+
+    #[test]
+    fn previews_are_one_line_and_keep_chinese_and_emoji() {
+        assert_eq!(preview("中文😀\r\n第二行\t末尾"), "中文😀 第二行 末尾");
+        assert!(!preview(&"文字😀\n".repeat(500)).contains('\n'));
     }
 }

@@ -4,6 +4,7 @@ mod config;
 pub mod db;
 mod instance;
 mod monitor;
+mod paste;
 mod theme;
 mod ui;
 
@@ -17,6 +18,7 @@ fn run() -> config::Result<()> {
     let Some(_instance) = instance::Instance::acquire()? else {
         return Ok(());
     };
+    let target = paste::previous_window();
     let mut store = config::Store::system()?;
     store.initialize_log()?;
     let (config, recovered) = store.load()?;
@@ -58,9 +60,12 @@ fn run() -> config::Result<()> {
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx, config.theme);
+            theme::install_fonts(&cc.egui_ctx);
             let monitor = monitor::Monitor::start(&config, cc.egui_ctx.clone())
                 .map_err(|error| std::io::Error::other(error.to_string()))?;
-            Ok(Box::new(ui::MainView::new(store, config, monitor)))
+            Ok(Box::new(ui::MainView::new(
+                store, config, monitor, database, target,
+            )))
         }),
     )?;
     Ok(())
