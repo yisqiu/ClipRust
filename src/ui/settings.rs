@@ -52,6 +52,8 @@ impl Draft {
         {
             return None;
         }
+        cfg.hotkey = cfg.hotkey.trim().to_owned();
+        cfg.plain_paste_hotkey = cfg.plain_paste_hotkey.trim().to_owned();
         cfg.retention_days = integer(&self.numbers[0], 1, 3650)?;
         cfg.max_items = integer(&self.numbers[1], 100, 100_000)?;
         cfg.max_text_kb = integer(&self.numbers[2], 1, 10_240)?;
@@ -247,27 +249,44 @@ impl Draft {
                                     (
                                         false,
                                         tr("唤出快捷键", "Show shortcut"),
-                                        &self.config.hotkey,
+                                        &mut self.config.hotkey,
                                     ),
                                     (
                                         true,
                                         tr("纯文本粘贴快捷键", "Paste as plain text"),
-                                        &self.config.plain_paste_hotkey,
+                                        &mut self.config.plain_paste_hotkey,
                                     ),
                                 ] {
-                                    ui.label(label);
-                                    let text = if self.recording == Some(plain) {
-                                        tr("按组合键…", "Press a shortcut…")
-                                    } else {
-                                        binding
-                                    };
-                                    if ui.button(text).clicked() {
-                                        self.recording = if self.recording == Some(plain) {
-                                            None
+                                    let label_id = ui.label(label).id;
+                                    ui.horizontal(|ui| {
+                                        let edit = TextEdit::singleline(binding)
+                                            .desired_width(110.0)
+                                            .hint_text("Alt+V");
+                                        if ui.add(edit).labelled_by(label_id).changed() {
+                                            self.recording = None;
+                                            self.error = None;
+                                        }
+                                        let text = if self.recording == Some(plain) {
+                                            tr("按键 / 取消", "Press / Cancel")
                                         } else {
-                                            Some(plain)
+                                            tr("录制", "Record")
                                         };
-                                        self.error = None;
+                                        if ui.button(text).clicked() {
+                                            self.recording = if self.recording == Some(plain) {
+                                                None
+                                            } else {
+                                                Some(plain)
+                                            };
+                                            self.error = None;
+                                        }
+                                    });
+                                    if Shortcut::parse(binding).is_none() {
+                                        ui.end_row();
+                                        ui.label("");
+                                        ui.label(tr(
+                                            "例如 Alt+V 或 Win+V",
+                                            "Examples: Alt+V or Win+V",
+                                        ));
                                     }
                                     ui.end_row();
                                 }
