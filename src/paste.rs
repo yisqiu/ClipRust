@@ -7,7 +7,7 @@ use std::{
     mem::size_of,
     ptr::{copy_nonoverlapping, null, null_mut},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::GlobalFree,
@@ -19,7 +19,9 @@ use windows_sys::Win32::{
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-            SendInput, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+            KEYEVENTF_SCANCODE,
+            MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+            VK_SHIFT,
         },
         WindowsAndMessaging::*,
     },
@@ -131,11 +133,14 @@ impl Drop for Transfer {
 }
 
 /// Convert the current clipboard to text without changing the foreground window.
-pub fn paste_plain(trigger: u16) {
-    let target = unsafe { GetForegroundWindow() };
-    if target.is_null() {
-        return;
-    }
+pub fn paste_plain(trigger: u16, target: Target) {
+    crate::diagnostics::event("hotkey_plain_paste");
+    let window = target.window as HWND;
+    let still_target = || {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(window, &mut pid) };
+        unsafe { GetForegroundWindow() == window && pid == target.pid }
+    };
     // Do not inject Ctrl+V while the user's original Shift/Alt/Win is down.
     let held = || {
         [
@@ -150,13 +155,24 @@ pub fn paste_plain(trigger: u16) {
         .into_iter()
         .any(|key| unsafe { GetAsyncKeyState(i32::from(key)) } < 0)
     };
-    for _ in 0..100 {
-        if !held() {
-            break;
+    let start = Instant::now();
+    let mut warned = false;
+    while held() && still_target() {
+        let elapsed = start.elapsed();
+        if elapsed >= Duration::from_millis(1500) && !warned {
+            warned = true;
+            tracing::warn!("plain paste waiting for delayed shortcut release");
+            crate::diagnostics::event("plain_paste_release_delayed");
+        }
+        // Brief worker-only grace period for long presses. Never inject while modifiers are held.
+        if elapsed >= Duration::from_secs(4) {
+            crate::diagnostics::event("plain_paste_release_timeout");
+            return;
         }
         thread::sleep(Duration::from_millis(10));
     }
-    if held() || unsafe { GetForegroundWindow() } != target {
+    if !still_target() {
+        crate::diagnostics::event("plain_paste_target_changed");
         return;
     }
     let text = {
@@ -167,15 +183,22 @@ pub fn paste_plain(trigger: u16) {
         (crate::monitor::read_text(10 * 1024 * 1024), sequence)
     };
     let (Some(text), sequence) = text else { return };
-    if text.is_empty() || unsafe { GetForegroundWindow() } != target {
+    if text.is_empty() || !still_target() {
         return;
     }
     if let Err(error) = write_plain(&text, Some(sequence)) {
         tracing::debug!(%error, "plain paste clipboard conversion skipped");
         return;
     }
-    if unsafe { GetForegroundWindow() } == target {
-        send_ctrl_v();
+    // Let the foreground input queue finish consuming the original hotkey releases.
+    thread::sleep(Duration::from_millis(50));
+    if still_target() && !held() {
+        crate::diagnostics::event(if send_ctrl_v() {
+            "plain_paste_sent"
+        } else {
+            tracing::warn!("plain paste input injection failed");
+            "plain_paste_send_failed"
+        });
     }
 }
 pub fn paste_to(target: Option<Target>, keep_open: bool) -> bool {
@@ -260,12 +283,14 @@ fn send_ctrl_v() -> bool {
 }
 
 fn key(virtual_key: u16, flags: u32) -> INPUT {
+    let scan = unsafe { MapVirtualKeyW(u32::from(virtual_key), MAPVK_VK_TO_VSC) } as u16;
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: virtual_key,
-                dwFlags: flags,
+                wVk: if scan == 0 { virtual_key } else { 0 },
+                wScan: scan,
+                dwFlags: flags | if scan == 0 { 0 } else { KEYEVENTF_SCANCODE },
                 ..Default::default()
             },
         },

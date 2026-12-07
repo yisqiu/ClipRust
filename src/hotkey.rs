@@ -204,6 +204,11 @@ pub enum Invocation {
     Hide,
     Search(SearchKey),
 }
+enum PasteJob {
+    Plain(u16, paste::Target),
+    Event(&'static str),
+}
+
 type Change = (Action, Option<Shortcut>, SyncSender<io::Result<()>>);
 
 pub struct Hotkeys {
@@ -211,12 +216,24 @@ pub struct Hotkeys {
     commands: Sender<Change>,
     activated: Receiver<Invocation>,
     thread: Option<JoinHandle<()>>,
+    paste_thread: Option<JoinHandle<()>>,
 }
 impl Hotkeys {
     pub fn start(ctx: Context) -> io::Result<Self> {
         let (commands, command_rx) = mpsc::channel::<Change>();
         let (activations, activated) = mpsc::channel();
         let (ready, ready_rx) = mpsc::sync_channel(1);
+        let (paste_tx, paste_rx) = mpsc::channel();
+        let paste_thread = thread::Builder::new()
+            .name("cliprust-paste".into())
+            .spawn(move || {
+                while let Ok(job) = paste_rx.recv() {
+                    match job {
+                        PasteJob::Plain(trigger, target) => paste::paste_plain(trigger, target),
+                        PasteJob::Event(event) => crate::diagnostics::event(event),
+                    }
+                }
+            })?;
         let thread = thread::Builder::new()
             .name("cliprust-hotkey".into())
             .spawn(move || {
@@ -247,7 +264,7 @@ impl Hotkeys {
                     match msg.message {
                         OUTSIDE_CLICK if instance::dismiss_on_outside_click() => {
                             instance::hide_own_window();
-                            crate::diagnostics::event("window_hidden_outside_click");
+                            let _ = paste_tx.send(PasteJob::Event("window_hidden_outside_click"));
                             let _ = activations.send(Invocation::Hide);
                             crate::instance::wake_ui(&ctx);
                         }
@@ -255,7 +272,7 @@ impl Hotkeys {
                             && instance::passive_owner_changed() =>
                         {
                             instance::hide_own_window();
-                            crate::diagnostics::event("window_hidden_foreground_changed");
+                            let _ = paste_tx.send(PasteJob::Event("window_hidden_foreground_changed"));
                             let _ = activations.send(Invocation::Hide);
                             crate::instance::wake_ui(&ctx);
                         }
@@ -281,15 +298,15 @@ impl Hotkeys {
                             if current[Action::Show as usize]
                                 .is_some_and(|(_, id)| id == msg.wParam as i32) =>
                         {
-                            crate::diagnostics::event("hotkey_show");
+                            let _ = paste_tx.send(PasteJob::Event("hotkey_show"));
                             let target = paste::previous_window();
                             let invocation = match instance::toggle_from_hotkey() {
                                 instance::Toggle::Show => {
-                                    crate::diagnostics::event("window_summoned_hotkey");
+                                    let _ = paste_tx.send(PasteJob::Event("window_summoned_hotkey"));
                                     Invocation::Show(target)
                                 }
                                 instance::Toggle::Hide => {
-                                    crate::diagnostics::event("window_hidden_hotkey");
+                                    let _ = paste_tx.send(PasteJob::Event("window_hidden_hotkey"));
                                     Invocation::Hide
                                 }
                                 instance::Toggle::KeepPinned => continue,
@@ -300,9 +317,9 @@ impl Hotkeys {
                         WM_HOTKEY => {
                             if let Some((key, id)) = current[Action::PlainPaste as usize]
                                 && id == msg.wParam as i32
+                                && let Some(target) = paste::previous_window()
                             {
-                                crate::diagnostics::event("hotkey_plain_paste");
-                                paste::paste_plain(key.key as u16);
+                                let _ = paste_tx.send(PasteJob::Plain(key.key as u16, target));
                             }
                         }
                         _ => {}
@@ -329,6 +346,7 @@ impl Hotkeys {
             commands,
             activated,
             thread: Some(thread),
+            paste_thread: Some(paste_thread),
         })
     }
     pub fn configure(&self, action: Action, shortcut: Option<Shortcut>) -> io::Result<()> {
@@ -353,6 +371,8 @@ impl Drop for Hotkeys {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        // Closing the hotkey thread closes the work queue. Never wait for a held key on UI exit.
+        drop(self.paste_thread.take());
     }
 }
 
