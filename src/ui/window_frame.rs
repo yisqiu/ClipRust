@@ -215,6 +215,7 @@ pub fn install(show_title_bar: bool) -> bool {
     let installed = !window.is_null()
         && unsafe { SetWindowSubclass(window, Some(resize_proc), SUBCLASS_ID, 0) != 0 };
     if installed {
+        instance::register_window(window);
         sync_input_hooks(window);
     }
     installed
@@ -241,6 +242,10 @@ unsafe extern "system" fn resize_proc(
     _: usize,
     _: usize,
 ) -> LRESULT {
+    if msg >= 0xc000 && msg == instance::wake_message() {
+        crate::hotkey::summon_from_instance();
+        return 0;
+    }
     match msg {
         WM_TIMER if w == working_set::TIMER => {
             working_set::elapsed(hwnd);
@@ -375,7 +380,10 @@ unsafe extern "system" fn resize_proc(
     }
     let result = unsafe { DefSubclassProc(hwnd, msg, w, l) };
     match msg {
-        WM_NCDESTROY => crate::hotkey::window_visibility_changed(false),
+        WM_NCDESTROY => {
+            instance::unregister_window(hwnd);
+            crate::hotkey::window_visibility_changed(false);
+        }
         WM_SHOWWINDOW | WM_SIZE => sync_input_hooks(hwnd),
         WM_WINDOWPOSCHANGED if l != 0 && unsafe {
             (*(l as *const WINDOWPOS)).flags

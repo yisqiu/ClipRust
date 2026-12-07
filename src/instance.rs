@@ -5,15 +5,16 @@ use std::{
     time::Duration,
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, RECT},
+    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, RECT},
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
     System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId},
     UI::WindowsAndMessaging::{
-        FindWindowW, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-        GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible,
+        EnumWindows, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetPropW, GetWindowLongPtrW, GetWindowRect,
+        GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible,
         MB_ICONERROR, MB_ICONWARNING, MessageBoxW, PostMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
         SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WM_PAINT,
+        RegisterWindowMessageW, RemovePropW, SetForegroundWindow, SetPropW, SetWindowLongPtrW,
+        SetWindowPos, ShowWindowAsync, WM_PAINT,
         WS_EX_NOACTIVATE, WS_EX_TOPMOST,
     },
 };
@@ -38,14 +39,12 @@ impl Instance {
         }
         let instance = Self(handle);
         if code == ERROR_ALREADY_EXISTS {
-            let title = wide(TITLE);
+            let message = wake_message();
             for _ in 0..100 {
-                let window = unsafe { FindWindowW(ptr::null(), title.as_ptr()) };
-                if !window.is_null() {
-                    // The existing window applies its own non-activating policy.
-                    unsafe {
-                        ShowWindowAsync(window, SW_SHOWNOACTIVATE);
-                    }
+                let window = find_window(None);
+                if !window.is_null() && message != 0
+                    && unsafe { PostMessageW(window, message, 0, 0) } != 0
+                {
                     break;
                 }
                 thread::sleep(Duration::from_millis(50));
@@ -87,19 +86,68 @@ pub fn show_warning(message: &str) {
     }
 }
 
-pub fn own_window() -> HWND {
-    let wnd = unsafe { FindWindowW(ptr::null(), windows_sys::w!("ClipRust")) };
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+const WINDOW_CLASS: &str = "Window Class";
+const WINDOW_MARKER: windows_sys::core::PCWSTR = windows_sys::w!("ClipRust.MainWindow.5FD66292");
+
+pub fn wake_message() -> u32 {
+    static MESSAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MESSAGE.get_or_init(|| unsafe {
+        RegisterWindowMessageW(windows_sys::w!("ClipRust.Show.5FD66292"))
+    })
+}
+
+pub fn register_window(window: HWND) {
+    WINDOW.store(window as isize, Ordering::Release);
+    let pid = std::process::id() as usize;
+    if unsafe { SetPropW(window, WINDOW_MARKER, pid as HANDLE) } == 0 {
+        tracing::warn!(error = %io::Error::last_os_error(), "could not mark main window");
+    }
+}
+
+pub fn unregister_window(window: HWND) {
+    let _ = WINDOW.compare_exchange(window as isize, 0, Ordering::AcqRel, Ordering::Acquire);
+    unsafe { RemovePropW(window, WINDOW_MARKER); }
+}
+
+fn window_pid(window: HWND) -> u32 {
     let mut pid = 0;
-    if !wnd.is_null() {
-        unsafe {
-            GetWindowThreadProcessId(wnd, &mut pid);
+    unsafe { GetWindowThreadProcessId(window, &mut pid); }
+    pid
+}
+
+fn find_window(pid: Option<u32>) -> HWND {
+    struct Lookup(Option<u32>, HWND);
+    unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> i32 {
+        let lookup = unsafe { &mut *(data as *mut Lookup) };
+        let owner = window_pid(window);
+        let wanted = lookup.0.unwrap_or_else(|| unsafe { GetPropW(window, WINDOW_MARKER) as usize as u32 });
+        if wanted == 0 || owner != wanted {
+            return 1;
         }
+        // Winit's top-level window class; message-only and tray windows have separate classes.
+        let mut class = [0_u16; 32];
+        let len = unsafe { GetClassNameW(window, class.as_mut_ptr(), class.len() as i32) };
+        if len > 0 && class[..len as usize].iter().copied().eq(WINDOW_CLASS.encode_utf16()) {
+            lookup.1 = window;
+            return 0;
+        }
+        1
     }
-    if pid == std::process::id() {
-        wnd
-    } else {
-        ptr::null_mut()
+    let mut lookup = Lookup(pid, ptr::null_mut());
+    unsafe { EnumWindows(Some(visit), (&mut lookup as *mut Lookup) as LPARAM); }
+    lookup.1
+}
+
+pub fn own_window() -> HWND {
+    let pid = std::process::id();
+    let cached = WINDOW.load(Ordering::Acquire) as HWND;
+    if !cached.is_null() && unsafe { IsWindow(cached) } != 0 && window_pid(cached) == pid {
+        return cached;
     }
+    let window = find_window(Some(pid));
+    WINDOW.store(window as isize, Ordering::Release);
+    window
 }
 
 static PASSIVE: AtomicBool = AtomicBool::new(true);

@@ -39,12 +39,20 @@ const FOREGROUND_CHANGED: u32 = WM_APP + 19;
 
 const TYPE_TO_SEARCH: u32 = WM_APP + 20;
 const UPDATE_INPUT_HOOKS: u32 = WM_APP + 21;
+const SUMMON_INSTANCE: u32 = WM_APP + 22;
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 
 pub fn window_visibility_changed(visible: bool) {
     let tid = HOOK_THREAD.load(Ordering::Acquire);
     if tid != 0 {
         unsafe { PostThreadMessageW(tid, UPDATE_INPUT_HOOKS, usize::from(visible), 0); }
+    }
+}
+
+pub fn summon_from_instance() {
+    let tid = HOOK_THREAD.load(Ordering::Acquire);
+    if tid != 0 {
+        unsafe { PostThreadMessageW(tid, SUMMON_INSTANCE, 0, 0); }
     }
 }
 
@@ -320,6 +328,13 @@ impl Hotkeys {
                 while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
                     match msg.message {
                         UPDATE_INPUT_HOOKS => input_hooks.set_visible(msg.wParam != 0, &paste_tx),
+                        SUMMON_INSTANCE => {
+                            let target = paste::previous_window();
+                            instance::summon_own_window();
+                            let _ = paste_tx.send(PasteJob::Event("window_summoned_second_instance"));
+                            let _ = activations.send(Invocation::Show(target));
+                            instance::wake_ui(&ctx);
+                        }
                         OUTSIDE_CLICK if instance::dismiss_on_outside_click() => {
                             instance::hide_own_window();
                             let _ = paste_tx.send(PasteJob::Event("window_hidden_outside_click"));
