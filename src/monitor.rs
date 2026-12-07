@@ -341,11 +341,25 @@ fn history_opt_out(format: u32) -> bool {
 
 pub(crate) fn read_text(max_bytes: usize) -> Option<String> {
     let memory = ClipboardMemory::lock(UNICODE_TEXT)?;
-    let len = (memory.bytes / 2).min(max_bytes + 1);
+    let len = (memory.bytes / 2).min(max_bytes.saturating_add(1));
     let units = unsafe { slice::from_raw_parts(memory.address.cast::<u16>(), len) };
-    let end = units.iter().position(|&unit| unit == 0)?;
+    decode_clipboard_text(units, max_bytes)
+}
+
+fn decode_clipboard_text(units: &[u16], max_bytes: usize) -> Option<String> {
+    let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
     let text = String::from_utf16_lossy(&units[..end]);
     (text.len() <= max_bytes).then_some(text)
+}
+
+#[cfg(test)]
+#[test]
+fn clipboard_text_decodes_without_nul_but_stops_at_terminator_when_present() {
+    let units: Vec<u16> = "中文😀".encode_utf16().collect();
+    assert_eq!(decode_clipboard_text(&units, 10).as_deref(), Some("中文😀"));
+    assert_eq!(decode_clipboard_text(&units, 9), None);
+    let padded: Vec<u16> = units.into_iter().chain([0, 0xcd, 0xcd]).collect();
+    assert_eq!(decode_clipboard_text(&padded, 10).as_deref(), Some("中文😀"));
 }
 
 fn process_for_window(window: HWND) -> Option<u32> {

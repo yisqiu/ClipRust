@@ -5,7 +5,7 @@ use crate::{
 use std::{
     io,
     mem::size_of,
-    ptr::{copy_nonoverlapping, null, null_mut},
+    ptr::{copy_nonoverlapping, null_mut},
     thread,
     time::{Duration, Instant},
 };
@@ -52,32 +52,46 @@ pub fn copy(text: &str) -> io::Result<()> {
     write_plain(text, None)
 }
 
+fn clipboard_owner() -> io::Result<HWND> {
+    // Reuse the UI HWND: its Win32 message pump remains live when hidden,
+    // including when monitoring is disabled. The paste worker need not own a window.
+    let owner = instance::own_window();
+    if !owner.is_null() {
+        return Ok(owner);
+    }
+    #[cfg(test)]
+    if std::env::var("CLIPRUST_ISOLATED_TEST").as_deref() == Ok("1") {
+        return test_clipboard_owner();
+    }
+    Err(io::Error::other("ClipRust clipboard owner is not available"))
+}
+
+#[cfg(test)]
+fn test_clipboard_owner() -> io::Result<HWND> {
+    thread_local! {
+        static OWNER: std::cell::Cell<HWND> = const { std::cell::Cell::new(null_mut()) };
+    }
+    OWNER.with(|slot| {
+        let cached = slot.get();
+        if !cached.is_null() && unsafe { IsWindow(cached) } != 0 {
+            return Ok(cached);
+        }
+        let owner = unsafe {
+            CreateWindowExW(
+                0, windows_sys::w!("STATIC"), std::ptr::null(), 0, 0, 0, 0, 0,
+                HWND_MESSAGE, null_mut(), null_mut(), std::ptr::null(),
+            )
+        };
+        if owner.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        slot.set(owner);
+        Ok(owner)
+    })
+}
+
 fn write_plain(text: &str, sequence: Option<u32>) -> io::Result<()> {
-    // A real owner HWND is required for EmptyClipboard + SetClipboardData.
-    let owner = unsafe {
-        CreateWindowExW(
-            0,
-            wide("STATIC").as_ptr(),
-            null(),
-            0,
-            0,
-            0,
-            0,
-            0,
-            HWND_MESSAGE,
-            null_mut(),
-            null_mut(),
-            null(),
-        )
-    };
-    if owner.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    let result = copy_to(owner, text, sequence);
-    unsafe {
-        DestroyWindow(owner);
-    }
-    result
+    copy_to(clipboard_owner()?, text, sequence)
 }
 
 fn copy_to(owner: HWND, text: &str, sequence: Option<u32>) -> io::Result<()> {
@@ -303,6 +317,7 @@ fn wide(text: &str) -> Vec<u16> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::ptr::null;
     use windows_sys::Win32::System::DataExchange::{GetClipboardData, IsClipboardFormatAvailable};
 
     /// Run only in the dedicated validation window station, never the user's clipboard.
@@ -336,6 +351,21 @@ pub(crate) mod tests {
         assert_clipboard(expected);
         assert_eq!(unsafe { IsClipboardFormatAvailable(rtf) }, 0);
     }
+    #[test]
+    #[ignore = "requires the isolated clipboard fixture"]
+    fn native_clipboard_reuses_registered_owner() {
+        use windows_sys::Win32::System::DataExchange::GetClipboardOwner;
+        assert_eq!(std::env::var("CLIPRUST_ISOLATED_TEST").as_deref(), Ok("1"));
+        let owner = test_clipboard_owner().unwrap();
+        instance::register_window(owner);
+        copy("first write").unwrap();
+        assert_eq!(unsafe { GetClipboardOwner() }, owner);
+        copy("second write 中文😀").unwrap();
+        assert_eq!(unsafe { GetClipboardOwner() }, owner);
+        assert_clipboard("second write 中文😀");
+        instance::unregister_window(owner);
+    }
+
     #[test]
     #[ignore = "helper child for the isolated clipboard fixture"]
     fn external_copy_child() {
