@@ -4,7 +4,7 @@ use std::{
     io,
     ptr::null_mut,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{self, Receiver, Sender, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -22,10 +22,11 @@ use windows_sys::Win32::{
         },
         WindowsAndMessaging::{
             CallNextHookEx, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GetAncestor, GetForegroundWindow,
-            GetMessageW, HC_ACTION, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG,
+            GetMessageW, HC_ACTION, HHOOK, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG,
             MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
             UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP,
-            WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN,
+            WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT,
+            WM_RBUTTONDOWN,
             WindowFromPoint,
         },
     },
@@ -37,6 +38,16 @@ const OUTSIDE_CLICK: u32 = WM_APP + 18;
 const FOREGROUND_CHANGED: u32 = WM_APP + 19;
 
 const TYPE_TO_SEARCH: u32 = WM_APP + 20;
+const UPDATE_INPUT_HOOKS: u32 = WM_APP + 21;
+static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+
+pub fn window_visibility_changed(visible: bool) {
+    let tid = HOOK_THREAD.load(Ordering::Acquire);
+    if tid != 0 {
+        unsafe { PostThreadMessageW(tid, UPDATE_INPUT_HOOKS, usize::from(visible), 0); }
+    }
+}
+
 static SEARCH_ARMED: AtomicBool = AtomicBool::new(false);
 
 pub fn arm_search(armed: bool) {
@@ -138,6 +149,9 @@ unsafe extern "system" fn foreground_changed(
 
 /// Observe button-down only to dismiss this popup. Never consume or store input.
 unsafe extern "system" fn outside_click(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if w as u32 == WM_MOUSEMOVE {
+        return unsafe { CallNextHookEx(null_mut(), code, w, l) };
+    }
     if code == HC_ACTION as i32
         && l != 0
         && matches!(w as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
@@ -209,6 +223,53 @@ enum PasteJob {
     Event(&'static str),
 }
 
+#[derive(Default)]
+struct InputHooks {
+    mouse: HHOOK,
+    keyboard: HHOOK,
+    visible: bool,
+}
+
+impl InputHooks {
+    fn set_visible(&mut self, visible: bool, events: &Sender<PasteJob>) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if visible {
+            let module = unsafe { GetModuleHandleW(null_mut()) };
+            self.mouse = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(outside_click), module, 0) };
+            if self.mouse.is_null() {
+                tracing::warn!(error = %io::Error::last_os_error(), "outside click observer unavailable");
+            }
+            self.keyboard = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(type_to_search), module, 0) };
+            if self.keyboard.is_null() {
+                tracing::warn!(error = %io::Error::last_os_error(), "type-to-search observer unavailable");
+            }
+            let _ = events.send(PasteJob::Event(if self.mouse.is_null() || self.keyboard.is_null() {
+                "input_hooks_install_failed"
+            } else {
+                "input_hooks_installed"
+            }));
+        } else {
+            arm_search(false);
+            let mut removed = true;
+            for hook in [&mut self.keyboard, &mut self.mouse] {
+                let handle = std::mem::replace(hook, null_mut());
+                if !handle.is_null() && unsafe { UnhookWindowsHookEx(handle) } == 0 {
+                    tracing::warn!(error = %io::Error::last_os_error(), "input hook removal failed");
+                    removed = false;
+                }
+            }
+            let _ = events.send(PasteJob::Event(if removed {
+                "input_hooks_removed"
+            } else {
+                "input_hooks_remove_failed"
+            }));
+        }
+    }
+}
+
 type Change = (Action, Option<Shortcut>, SyncSender<io::Result<()>>);
 
 pub struct Hotkeys {
@@ -241,17 +302,13 @@ impl Hotkeys {
                 unsafe {
                     PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
                 }
-                if ready.send(unsafe { GetCurrentThreadId() }).is_err() {
+                let tid = unsafe { GetCurrentThreadId() };
+                HOOK_THREAD.store(tid, Ordering::Release);
+                if ready.send(tid).is_err() {
+                    HOOK_THREAD.store(0, Ordering::Release);
                     return;
                 }
-                let mouse_hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(outside_click), GetModuleHandleW(null_mut()), 0) };
-                if mouse_hook.is_null() {
-                    tracing::warn!(error = %io::Error::last_os_error(), "outside click observer unavailable");
-                }
-                let type_hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(type_to_search), GetModuleHandleW(null_mut()), 0) };
-                if type_hook.is_null() {
-                    tracing::warn!(error = %io::Error::last_os_error(), "type-to-search observer unavailable");
-                }
+                let mut input_hooks = InputHooks::default();
                 let foreground_hook = unsafe { SetWinEventHook(
                     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, null_mut(),
                     Some(foreground_changed), 0, 0, WINEVENT_OUTOFCONTEXT,
@@ -262,6 +319,7 @@ impl Hotkeys {
                 let mut current: [Option<(Shortcut, i32)>; 2] = [None; 2];
                 while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
                     match msg.message {
+                        UPDATE_INPUT_HOOKS => input_hooks.set_visible(msg.wParam != 0, &paste_tx),
                         OUTSIDE_CLICK if instance::dismiss_on_outside_click() => {
                             instance::hide_own_window();
                             let _ = paste_tx.send(PasteJob::Event("window_hidden_outside_click"));
@@ -328,12 +386,8 @@ impl Hotkeys {
                 if !foreground_hook.is_null() {
                     unsafe { UnhookWinEvent(foreground_hook); }
                 }
-                if !type_hook.is_null() {
-                    unsafe { UnhookWindowsHookEx(type_hook); }
-                }
-                if !mouse_hook.is_null() {
-                    unsafe { UnhookWindowsHookEx(mouse_hook); }
-                }
+                HOOK_THREAD.store(0, Ordering::Release);
+                input_hooks.set_visible(false, &paste_tx);
                 for (_, id) in current.into_iter().flatten() {
                     unsafe {
                         UnregisterHotKey(null_mut(), id);

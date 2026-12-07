@@ -15,11 +15,11 @@ use windows_sys::Win32::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             GWL_EXSTYLE, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT,
-            HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsWindowVisible, IsZoomed, KillTimer,
+            HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic, IsWindowVisible, IsZoomed, KillTimer,
             MA_NOACTIVATE, STYLESTRUCT, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer,
             SetWindowPos, WINDOWPOS, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONUP,
             WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-            WM_NCRBUTTONUP, WM_SHOWWINDOW, WM_STYLECHANGING, WM_TIMER, WM_WINDOWPOSCHANGED,
+            WM_NCRBUTTONUP, WM_SHOWWINDOW, WM_SIZE, WM_STYLECHANGING, WM_TIMER, WM_WINDOWPOSCHANGED,
             WM_WINDOWPOSCHANGING, WS_EX_NOACTIVATE,
         },
     },
@@ -212,8 +212,18 @@ pub fn set_title_bar(show: bool) {
 pub fn install(show_title_bar: bool) -> bool {
     set_title_bar(show_title_bar);
     let window = instance::own_window();
-    !window.is_null()
-        && unsafe { SetWindowSubclass(window, Some(resize_proc), SUBCLASS_ID, 0) != 0 }
+    let installed = !window.is_null()
+        && unsafe { SetWindowSubclass(window, Some(resize_proc), SUBCLASS_ID, 0) != 0 };
+    if installed {
+        sync_input_hooks(window);
+    }
+    installed
+}
+
+fn sync_input_hooks(hwnd: HWND) {
+    crate::hotkey::window_visibility_changed(unsafe {
+        IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0
+    });
 }
 
 fn point(l: LPARAM) -> POINT {
@@ -363,7 +373,18 @@ unsafe extern "system" fn resize_proc(
         }
         _ => {}
     }
-    unsafe { DefSubclassProc(hwnd, msg, w, l) }
+    let result = unsafe { DefSubclassProc(hwnd, msg, w, l) };
+    match msg {
+        WM_NCDESTROY => crate::hotkey::window_visibility_changed(false),
+        WM_SHOWWINDOW | WM_SIZE => sync_input_hooks(hwnd),
+        WM_WINDOWPOSCHANGED if l != 0 && unsafe {
+            (*(l as *const WINDOWPOS)).flags
+                & (SWP_HIDEWINDOW | windows_sys::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW)
+                != 0
+        } => sync_input_hooks(hwnd),
+        _ => {}
+    }
+    result
 }
 
 fn resize_hit(r: RECT, p: POINT, grip: i32) -> Option<u32> {
