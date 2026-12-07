@@ -1126,28 +1126,29 @@ impl eframe::App for MainView {
         self.remember_window(ctx);
         self.tray_actions(ctx);
         let mut opening_key = None;
-        match self.hotkeys.as_ref().and_then(Hotkeys::invocation) {
-            Some(Invocation::Show(target)) => {
-                // A focus-lost event from the preceding search/settings frame
-                // must not dismiss a newly summoned non-activating popup.
-                self.was_focused = false;
-                self.target = target;
-                self.show_passive(ctx);
-            }
-            Some(Invocation::Search(key)) => {
-                if self.settings.is_none()
-                    && self.full_preview.is_none()
-                    && crate::instance::activate_for_search(key.owner)
-                {
-                    self.open_search(ctx);
-                    opening_key = Some(key);
-                } else {
-                    key.replay(false);
+        while let Some(invocation) = self.hotkeys.as_ref().and_then(Hotkeys::next_invocation) {
+            match invocation {
+                Invocation::Show(target) => {
+                    // A focus-lost event from the preceding search/settings frame
+                    // must not dismiss a newly summoned non-activating popup.
+                    self.was_focused = false;
+                    self.target = target;
+                    self.show_passive(ctx);
                 }
+                Invocation::Search(key) => {
+                    if self.settings.is_none()
+                        && self.full_preview.is_none()
+                        && crate::instance::activate_for_search(key.owner)
+                    {
+                        self.open_search(ctx);
+                        opening_key = Some(key);
+                    } else {
+                        key.replay(false);
+                    }
+                }
+                Invocation::Hide if !crate::instance::is_pinned() => self.close_history(ctx),
+                Invocation::Hide => {}
             }
-            Some(Invocation::Hide) if !crate::instance::is_pinned() => self.close_history(ctx),
-            Some(Invocation::Hide) => {}
-            None => {}
         }
         self.handle_blur(ctx);
         let visible = crate::instance::is_own_window_visible();

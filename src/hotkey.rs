@@ -413,16 +413,16 @@ impl Hotkeys {
         }
         response.recv().map_err(io::Error::other)?
     }
-    pub fn invocation(&self) -> Option<Invocation> {
-        self.activated.try_iter().last()
+    pub fn next_invocation(&self) -> Option<Invocation> {
+        self.activated.try_recv().ok()
     }
 }
 impl Drop for Hotkeys {
     fn drop(&mut self) {
-        unsafe {
-            PostThreadMessageW(self.tid, WM_QUIT, 0, 0);
-        }
         if let Some(thread) = self.thread.take() {
+            unsafe {
+                PostThreadMessageW(self.tid, WM_QUIT, 0, 0);
+            }
             let _ = thread.join();
         }
         // Closing the hotkey thread closes the work queue. Never wait for a held key on UI exit.
@@ -464,6 +464,31 @@ fn replace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_invocations_are_read_in_order_without_dropping_tail_or_head() {
+        let (tx, activated) = mpsc::channel();
+        let hotkeys = Hotkeys {
+            tid: 0,
+            commands: mpsc::channel().0,
+            activated,
+            thread: None,
+            paste_thread: None,
+        };
+        tx.send(Invocation::Show(None)).unwrap();
+        tx.send(Invocation::Search(SearchKey {
+            owner: 10,
+            vk: 65,
+            scan: 30,
+            extended: false,
+        })).unwrap();
+        tx.send(Invocation::Hide).unwrap();
+
+        assert!(matches!(hotkeys.next_invocation(), Some(Invocation::Show(None))));
+        assert!(matches!(hotkeys.next_invocation(), Some(Invocation::Search(key)) if key.vk == 65));
+        assert!(matches!(hotkeys.next_invocation(), Some(Invocation::Hide)));
+        assert!(hotkeys.next_invocation().is_none());
+    }
 
     #[test]
     fn shortcut_parser_checks_modifiers_and_function_range() {
