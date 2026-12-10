@@ -1,6 +1,6 @@
 use crate::{
     config::Result,
-    db::{CapturedRow, Cursor, Database, Filter, PAGE_SIZE, RowLite},
+    db::{CapturedRow, Cursor, Database, Filter, PAGE_SIZE, RowLite, contains_ascii_folded},
 };
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -59,12 +59,7 @@ impl Feed {
         let matching_query = {
             let active = self.search.lock().expect("search context poisoned");
             let query = active.1.as_bytes();
-            (!query.is_empty()
-                && text
-                    .as_bytes()
-                    .windows(query.len())
-                    .any(|part| part.eq_ignore_ascii_case(query)))
-            .then_some(active.0)
+            (!query.is_empty() && contains_ascii_folded(text.as_bytes(), query)).then_some(active.0)
         };
         self.send
             .send(Change::Captured {
@@ -186,6 +181,85 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_classification_keeps_literal_ascii_case_and_unicode_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let row = db.capture_row("fixture", "").unwrap().row;
+        let (feed, rx) = Feed::channel();
+        for text in ["first A%_ß 日本", "a%_ẞ", "末尾aBc", "", "abc", "a__"] {
+            for query in ["", "a%_ß", "%_", "日", "末尾ABC", "末尾abc!", "B", "ẞ"] {
+                let generation = feed.watch(query);
+                let expected = !query.is_empty()
+                    && text
+                        .as_bytes()
+                        .windows(query.len())
+                        .any(|part| part.eq_ignore_ascii_case(query.as_bytes()));
+                assert!(feed.captured(
+                    CapturedRow {
+                        row: row.clone(),
+                        inserted: false
+                    },
+                    text
+                ));
+                let Change::Captured { matching_query, .. } = rx.try_recv().unwrap() else {
+                    panic!("unexpected change");
+                };
+                assert_eq!(
+                    matching_query,
+                    expected.then_some(generation),
+                    "{text:?} {query:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual active-search clipboard classification benchmark"]
+    fn capture_match_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let row = db.capture_row("benchmark payload", "").unwrap().row;
+        let (feed, rx) = Feed::channel();
+        let generation = feed.watch("nEedle_日本");
+        for size in [1024, 1024 * 1024, 10 * 1024 * 1024] {
+            for hit in [false, true] {
+                let suffix = if hit { "NEEDLE_日本" } else { "" };
+                let text = "a".repeat(size - suffix.len()) + suffix;
+                let runs = if size < 2048 { 128 } else { 4 };
+                let mut samples = Vec::new();
+                for round in 0..12 {
+                    let start = Instant::now();
+                    for _ in 0..runs {
+                        assert!(feed.captured(
+                            CapturedRow {
+                                row: row.clone(),
+                                inserted: false,
+                            },
+                            black_box(&text)
+                        ));
+                        let Change::Captured { matching_query, .. } = rx.try_recv().unwrap() else {
+                            panic!("unexpected change");
+                        };
+                        assert_eq!(matching_query, hit.then_some(generation));
+                    }
+                    if round > 0 {
+                        samples.push(start.elapsed().as_secs_f64() * 1e6 / f64::from(runs));
+                    }
+                }
+                samples.sort_by(f64::total_cmp);
+                println!(
+                    "bytes={size} hit={hit} n={} median_us={:.3} min_us={:.3} max_us={:.3}",
+                    samples.len(),
+                    samples[samples.len() / 2],
+                    samples[0],
+                    samples[samples.len() - 1]
+                );
+            }
+        }
+    }
 
     #[test]
     fn unpinning_loaded_entry_does_not_skip_unseen_pinned_rows() {

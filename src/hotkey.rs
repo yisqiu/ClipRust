@@ -227,7 +227,7 @@ pub enum Invocation {
     Search(SearchKey),
 }
 enum PasteJob {
-    Plain(u16, paste::Target),
+    Plain(u16, paste::Target, u32),
     Event(&'static str),
 }
 
@@ -298,7 +298,7 @@ impl Hotkeys {
             .spawn(move || {
                 while let Ok(job) = paste_rx.recv() {
                     match job {
-                        PasteJob::Plain(trigger, target) => paste::paste_plain(trigger, target),
+                        PasteJob::Plain(trigger, target, sequence) => paste::paste_plain(trigger, target, sequence),
                         PasteJob::Event(event) => crate::diagnostics::event(event),
                     }
                 }
@@ -392,7 +392,10 @@ impl Hotkeys {
                                 && id == msg.wParam as i32
                                 && let Some(target) = paste::previous_window()
                             {
-                                let _ = paste_tx.send(PasteJob::Plain(key.key as u16, target));
+                                let sequence = paste::clipboard_sequence();
+                                if sequence != 0 {
+                                    let _ = paste_tx.send(PasteJob::Plain(key.key as u16, target, sequence));
+                                }
                             }
                         }
                         _ => {}

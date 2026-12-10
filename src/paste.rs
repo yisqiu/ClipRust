@@ -48,8 +48,12 @@ pub fn previous_window() -> Option<Target> {
     })
 }
 
+pub fn clipboard_sequence() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
 pub fn copy(text: &str) -> io::Result<()> {
-    write_plain(text, None)
+    write_plain(text, None).map(|_| ())
 }
 
 fn clipboard_owner() -> io::Result<HWND> {
@@ -90,25 +94,27 @@ fn test_clipboard_owner() -> io::Result<HWND> {
     })
 }
 
-fn write_plain(text: &str, sequence: Option<u32>) -> io::Result<()> {
+fn write_plain(text: &str, sequence: Option<u32>) -> io::Result<u32> {
     copy_to(clipboard_owner()?, text, sequence)
 }
 
-fn copy_to(owner: HWND, text: &str, sequence: Option<u32>) -> io::Result<()> {
+fn copy_to(owner: HWND, text: &str, sequence: Option<u32>) -> io::Result<u32> {
     let format = register_format(OWN_WRITE_FORMAT)?;
     let text = wide(text);
     let mut marker = Transfer::new(&1_u32.to_le_bytes())?;
     let mut unicode =
         Transfer::new(unsafe { std::slice::from_raw_parts(text.as_ptr().cast(), text.len() * 2) })?;
     let _clipboard = Clipboard::open(owner)?;
-    if sequence.is_some_and(|n| unsafe { GetClipboardSequenceNumber() } != n) {
+    if sequence.is_some_and(|n| clipboard_sequence() != n) {
         return Err(io::Error::other("Clipboard changed before plain paste"));
     }
     if unsafe { EmptyClipboard() } == 0 {
         return Err(io::Error::last_os_error());
     }
     marker.publish(format)?;
-    unicode.publish(UNICODE_TEXT)
+    unicode.publish(UNICODE_TEXT)?;
+    // Read the resulting sequence while still holding the clipboard lock.
+    Ok(clipboard_sequence())
 }
 
 struct Transfer(HANDLE);
@@ -147,7 +153,7 @@ impl Drop for Transfer {
 }
 
 /// Convert the current clipboard to text without changing the foreground window.
-pub fn paste_plain(trigger: u16, target: Target) {
+pub fn paste_plain(trigger: u16, target: Target, trigger_sequence: u32) {
     crate::diagnostics::event("hotkey_plain_paste");
     let window = target.window as HWND;
     let still_target = || {
@@ -189,32 +195,56 @@ pub fn paste_plain(trigger: u16, target: Target) {
         crate::diagnostics::event("plain_paste_target_changed");
         return;
     }
-    let text = {
-        let Ok(_clipboard) = Clipboard::open(null_mut()) else {
+    let (text, sequence) = match read_plain_snapshot(trigger_sequence) {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => {
+            crate::diagnostics::event("plain_paste_clipboard_changed_or_empty");
             return;
-        };
-        let sequence = unsafe { GetClipboardSequenceNumber() };
-        (crate::monitor::read_text(10 * 1024 * 1024), sequence)
+        }
+        Err(error) => {
+            tracing::debug!(%error, "plain paste could not open clipboard");
+            return;
+        }
     };
-    let (Some(text), sequence) = text else { return };
-    if text.is_empty() || !still_target() {
+    if !still_target() {
+        crate::diagnostics::event("plain_paste_target_changed");
         return;
     }
-    if let Err(error) = write_plain(&text, Some(sequence)) {
-        tracing::debug!(%error, "plain paste clipboard conversion skipped");
-        return;
-    }
+    let converted_sequence = match write_plain(&text, Some(sequence)) {
+        Ok(sequence) => sequence,
+        Err(error) => {
+            tracing::debug!(%error, "plain paste clipboard conversion skipped");
+            crate::diagnostics::event("plain_paste_conversion_skipped");
+            return;
+        }
+    };
     // Let the foreground input queue finish consuming the original hotkey releases.
     thread::sleep(Duration::from_millis(50));
-    if still_target() && !held() {
-        crate::diagnostics::event(if send_ctrl_v() {
-            "plain_paste_sent"
-        } else {
-            tracing::warn!("plain paste input injection failed");
-            "plain_paste_send_failed"
-        });
-    }
+    let event = if !still_target() {
+        "plain_paste_target_changed"
+    } else if clipboard_sequence() != converted_sequence {
+        "plain_paste_clipboard_changed_after_conversion"
+    } else if held() {
+        "plain_paste_modifiers_reengaged"
+    } else if send_ctrl_v() {
+        "plain_paste_sent"
+    } else {
+        tracing::warn!("plain paste input injection failed");
+        "plain_paste_send_failed"
+    };
+    crate::diagnostics::event(event);
 }
+fn read_plain_snapshot(trigger_sequence: u32) -> io::Result<Option<(String, u32)>> {
+    let _clipboard = Clipboard::open(null_mut())?;
+    if clipboard_sequence() != trigger_sequence {
+        return Ok(None);
+    }
+    // Delayed rendering can advance the sequence without a new user copy.
+    Ok(crate::monitor::read_text(10 * 1024 * 1024)
+        .filter(|text| !text.is_empty())
+        .map(|text| (text, clipboard_sequence())))
+}
+
 pub fn paste_to(target: Option<Target>, keep_open: bool) -> bool {
     let Some(target) = target else { return false };
     let original_pid = target.pid;
@@ -319,6 +349,21 @@ pub(crate) mod tests {
     use super::*;
     use std::ptr::null;
     use windows_sys::Win32::System::DataExchange::{GetClipboardData, IsClipboardFormatAvailable};
+
+    #[test]
+    #[ignore = "requires the isolated clipboard fixture"]
+    fn plain_paste_rejects_clipboard_changed_since_trigger() {
+        assert_eq!(std::env::var("CLIPRUST_ISOLATED_TEST").as_deref(), Ok("1"));
+        copy("selection when pressed").unwrap();
+        let trigger_sequence = unsafe { GetClipboardSequenceNumber() };
+        assert_eq!(
+            read_plain_snapshot(trigger_sequence).unwrap().unwrap().0,
+            "selection when pressed"
+        );
+        copy("new selection following shortcut").unwrap();
+        assert_ne!(unsafe { GetClipboardSequenceNumber() }, trigger_sequence);
+        assert!(read_plain_snapshot(trigger_sequence).unwrap().is_none());
+    }
 
     /// Run only in the dedicated validation window station, never the user's clipboard.
     #[test]

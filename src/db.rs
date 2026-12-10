@@ -152,7 +152,7 @@ fn search_pattern(query: &str) -> String {
 
 // SQLite's default LIKE folds ASCII case only. Use a fast byte-level
 // rejection of literal nonmatches before the definitive SQLite LIKE check.
-fn contains_ascii_folded(text: &[u8], needle: &[u8]) -> bool {
+pub(crate) fn contains_ascii_folded(text: &[u8], needle: &[u8]) -> bool {
     let Some((&first, rest)) = needle.split_first() else {
         return true;
     };

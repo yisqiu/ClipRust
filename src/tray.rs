@@ -165,16 +165,13 @@ impl TrayWindow {
         if hwnd.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let mut tray = Self {
+        Ok(Self {
             hwnd,
             icon: null_mut(),
             icon_size: 0,
             retries_left: 0,
             installed: false,
-        };
-        tray.reload_icon()?;
-        tray.restart_install();
-        Ok(tray)
+        })
     }
     fn data(&self) -> NOTIFYICONDATAW {
         let mut data = NOTIFYICONDATAW {
@@ -239,6 +236,9 @@ impl TrayWindow {
     fn install(&mut self) -> bool {
         if let Err(error) = self.reload_icon() {
             tracing::warn!(%error, "could not reload notification area icon");
+            if self.icon.is_null() {
+                return false;
+            }
         }
         let mut data = self.data();
         if unsafe { Shell_NotifyIconW(NIM_ADD, &data) } == 0 {
@@ -292,6 +292,9 @@ impl TrayWindow {
     }
 
     fn run(&mut self, send: Sender<Action>, state: &MenuState, ctx: &Context, running: SharedConfig) {
+        // The rendezvous in Tray::start has already returned. A slow or
+        // starting shell must not delay application and hotkey startup.
+        self.restart_install();
         let mut message = MSG::default();
         while unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } > 0 {
             match message.message {
