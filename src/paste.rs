@@ -6,6 +6,7 @@ use std::{
     io,
     mem::size_of,
     ptr::{copy_nonoverlapping, null_mut},
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -13,8 +14,8 @@ use windows_sys::Win32::{
     Foundation::GlobalFree,
     Foundation::{HANDLE, HWND},
     System::{
-        DataExchange::{EmptyClipboard, GetClipboardSequenceNumber, SetClipboardData},
-        Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+        DataExchange::{EmptyClipboard, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber, SetClipboardData},
+        Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
     },
     UI::{
         Input::KeyboardAndMouse::{
@@ -94,14 +95,43 @@ fn test_clipboard_owner() -> io::Result<HWND> {
     })
 }
 
-fn write_plain(text: &str, sequence: Option<u32>) -> io::Result<u32> {
+fn write_plain(text: &str, sequence: Option<u32>) -> io::Result<WriteMarker> {
     copy_to(clipboard_owner()?, text, sequence)
 }
 
-fn copy_to(owner: HWND, text: &str, sequence: Option<u32>) -> io::Result<u32> {
+struct WriteMarker {
+    owner: HWND,
+    format: u32,
+    token: u64,
+}
+
+impl WriteMarker {
+    fn committed_sequence(&self) -> io::Result<Option<u32>> {
+        let _clipboard = Clipboard::open(null_mut())?;
+        if unsafe { GetClipboardOwner() } != self.owner {
+            return Ok(None);
+        }
+        let handle = unsafe { GetClipboardData(self.format) };
+        if handle.is_null() || unsafe { GlobalSize(handle) } < size_of::<u64>() {
+            return Ok(None);
+        }
+        let address = unsafe { GlobalLock(handle) }.cast::<[u8; 8]>();
+        if address.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // The locked clipboard owns the handle; we only read the checked eight bytes.
+        let token = u64::from_le_bytes(unsafe { address.read_unaligned() });
+        unsafe { GlobalUnlock(handle); }
+        Ok((token == self.token).then(clipboard_sequence))
+    }
+}
+
+fn copy_to(owner: HWND, text: &str, sequence: Option<u32>) -> io::Result<WriteMarker> {
+    static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
     let format = register_format(OWN_WRITE_FORMAT)?;
+    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
     let text = wide(text);
-    let mut marker = Transfer::new(&1_u32.to_le_bytes())?;
+    let mut marker = Transfer::new(&token.to_le_bytes())?;
     let mut unicode =
         Transfer::new(unsafe { std::slice::from_raw_parts(text.as_ptr().cast(), text.len() * 2) })?;
     let _clipboard = Clipboard::open(owner)?;
@@ -113,8 +143,8 @@ fn copy_to(owner: HWND, text: &str, sequence: Option<u32>) -> io::Result<u32> {
     }
     marker.publish(format)?;
     unicode.publish(UNICODE_TEXT)?;
-    // Read the resulting sequence while still holding the clipboard lock.
-    Ok(clipboard_sequence())
+    // CloseClipboard commits the write and can advance the sequence.
+    Ok(WriteMarker { owner, format, token })
 }
 
 struct Transfer(HANDLE);
@@ -210,8 +240,8 @@ pub fn paste_plain(trigger: u16, target: Target, trigger_sequence: u32) {
         crate::diagnostics::event("plain_paste_target_changed");
         return;
     }
-    let converted_sequence = match write_plain(&text, Some(sequence)) {
-        Ok(sequence) => sequence,
+    let write = match write_plain(&text, Some(sequence)) {
+        Ok(write) => write,
         Err(error) => {
             tracing::debug!(%error, "plain paste clipboard conversion skipped");
             crate::diagnostics::event("plain_paste_conversion_skipped");
@@ -220,9 +250,18 @@ pub fn paste_plain(trigger: u16, target: Target, trigger_sequence: u32) {
     };
     // Let the foreground input queue finish consuming the original hotkey releases.
     thread::sleep(Duration::from_millis(50));
+    // Verify this exact write after the clipboard transaction has closed.
+    let converted_sequence = match write.committed_sequence() {
+        Ok(sequence) => sequence,
+        Err(error) => {
+            tracing::debug!(%error, "plain paste could not verify clipboard write");
+            crate::diagnostics::event("plain_paste_clipboard_verification_failed");
+            return;
+        }
+    };
     let event = if !still_target() {
         "plain_paste_target_changed"
-    } else if clipboard_sequence() != converted_sequence {
+    } else if converted_sequence != Some(clipboard_sequence()) {
         "plain_paste_clipboard_changed_after_conversion"
     } else if held() {
         "plain_paste_modifiers_reengaged"
@@ -348,7 +387,7 @@ fn wide(text: &str) -> Vec<u16> {
 pub(crate) mod tests {
     use super::*;
     use std::ptr::null;
-    use windows_sys::Win32::System::DataExchange::{GetClipboardData, IsClipboardFormatAvailable};
+    use windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable;
 
     #[test]
     #[ignore = "requires the isolated clipboard fixture"]
@@ -392,9 +431,18 @@ pub(crate) mod tests {
             assert_eq!(crate::monitor::read_text(1024).as_deref(), Some(expected));
             unsafe { GetClipboardSequenceNumber() }
         };
-        write_plain(expected, Some(sequence)).unwrap();
+        let converted = write_plain(expected, Some(sequence)).unwrap();
+        assert_eq!(
+            converted.committed_sequence().unwrap(),
+            Some(clipboard_sequence()),
+            "unchanged clipboard must pass the paste guard after CloseClipboard"
+        );
         assert_clipboard(expected);
         assert_eq!(unsafe { IsClipboardFormatAvailable(rtf) }, 0);
+        copy("a later ClipRust write with the same owner").unwrap();
+        assert_eq!(converted.committed_sequence().unwrap(), None);
+        copy_external_fixture_text("a later external write").unwrap();
+        assert_eq!(converted.committed_sequence().unwrap(), None);
     }
     #[test]
     #[ignore = "requires the isolated clipboard fixture"]
