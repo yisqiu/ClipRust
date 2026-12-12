@@ -15,6 +15,7 @@ pub const ACCENT: Color32 = Color32::from_rgb(217, 145, 63);
 
 pub struct Palette {
     pub surface: Color32,
+    pub chrome: Color32,
     pub border: Color32,
     pub hover: Color32,
     pub selected: Color32,
@@ -27,6 +28,7 @@ impl Palette {
         if theme == Theme::Dark {
             Self {
                 surface: Color32::from_rgb(17, 17, 19),
+                chrome: Color32::from_rgb(22, 23, 26),
                 border: Color32::from_rgb(38, 38, 42),
                 hover: Color32::from_rgb(28, 29, 32),
                 selected: Color32::from_rgb(38, 38, 42),
@@ -36,6 +38,7 @@ impl Palette {
         } else {
             Self {
                 surface: Color32::from_gray(248),
+                chrome: Color32::from_gray(240),
                 border: Color32::from_gray(215),
                 hover: Color32::from_gray(235),
                 selected: Color32::from_gray(227),

@@ -2,7 +2,7 @@ use crate::{
     config::{Config, Language, Theme},
     hotkey::Shortcut,
     system_settings,
-    theme::ACCENT,
+    theme::{ACCENT, Palette},
 };
 use eframe::egui::{
     self, Align, Button, Context, Frame, Grid, Key, Layout, RichText, ScrollArea, TextEdit,
@@ -117,21 +117,27 @@ impl Draft {
             return Some(Decision::Close);
         }
 
-        let header = TopBottomPanel::top("settings-head").show(ctx, |ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .button("×")
-                    .on_hover_text(tr("关闭设置", "Close settings"))
-                    .clicked()
-                {
-                    action = Some(Decision::Close);
-                }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.heading(tr("设置", "Settings"));
-                    ui.weak(concat!("v", env!("CARGO_PKG_VERSION")));
+        let palette = Palette::new(self.config.theme);
+        let band = Frame::new()
+            .fill(palette.chrome)
+            .inner_margin(egui::Margin::symmetric(12, 6));
+        let header = TopBottomPanel::top("settings-head")
+            .frame(band)
+            .show(ctx, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .button("×")
+                        .on_hover_text(tr("关闭设置", "Close settings"))
+                        .clicked()
+                    {
+                        action = Some(Decision::Close);
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.heading(tr("设置", "Settings"));
+                        ui.weak(concat!("v", env!("CARGO_PKG_VERSION")));
+                    });
                 });
             });
-        });
         if ctx.input(|input| {
             input.pointer.secondary_clicked()
                 && input
@@ -141,25 +147,27 @@ impl Draft {
         }) {
             super::window_frame::toggle_width(crate::instance::own_window());
         }
-        TopBottomPanel::bottom("settings-actions").show(ctx, |ui| {
-            if let Some(error) = &self.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            ui.horizontal(|ui| {
-                let valid = self.validated().is_some();
-                let save = Button::new(
-                    RichText::new(tr("保存设置", "Save settings"))
-                        .color(egui::Color32::from_rgb(17, 17, 19)),
-                )
-                .fill(ACCENT);
-                if ui.add_enabled(valid, save).clicked() {
-                    action = Some(Decision::Save);
+        TopBottomPanel::bottom("settings-actions")
+            .frame(band)
+            .show(ctx, |ui| {
+                if let Some(error) = &self.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
                 }
-                if ui.button(tr("恢复默认", "Restore defaults")).clicked() {
-                    action = Some(Decision::Reset);
-                }
+                ui.horizontal(|ui| {
+                    let valid = self.validated().is_some();
+                    let save = Button::new(
+                        RichText::new(tr("保存设置", "Save settings"))
+                            .color(egui::Color32::from_rgb(17, 17, 19)),
+                    )
+                    .fill(ACCENT);
+                    if ui.add_enabled(valid, save).clicked() {
+                        action = Some(Decision::Save);
+                    }
+                    if ui.button(tr("恢复默认", "Restore defaults")).clicked() {
+                        action = Some(Decision::Reset);
+                    }
+                });
             });
-        });
         egui::CentralPanel::default()
             .frame(Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(12)))
             .show(ctx, |ui| {

@@ -284,16 +284,16 @@ impl MainView {
         let storage_changed = old.storage_dir != next.storage_dir;
         next.window = self.current_window;
         let previous_shortcuts = [self.shortcut, self.plain_shortcut];
-        for (action, old_binding, binding) in [
-            (HotkeyAction::Show, &old.hotkey, &next.hotkey),
+        for (action, registered, binding) in [
+            (HotkeyAction::Show, self.shortcut, &next.hotkey),
             (
                 HotkeyAction::PlainPaste,
-                &old.plain_paste_hotkey,
+                self.plain_shortcut,
                 &next.plain_paste_hotkey,
             ),
         ] {
             let requested = Shortcut::parse(binding);
-            if Shortcut::parse(old_binding) != requested
+            if registered != requested
                 && let Err(error) = self.set_shortcut(action, requested)
             {
                 self.restore_shortcuts(previous_shortcuts);
@@ -609,11 +609,14 @@ impl MainView {
     }
 
     fn receive_changes(&mut self) {
+        let Ok(mut change) = self.changes.try_recv() else {
+            return;
+        };
         let selects_before = self.db.select_count();
         let old_index = self.selected_index().unwrap_or_default();
         let mut captures = 0;
         let mut removed = 0;
-        while let Ok(change) = self.changes.try_recv() {
+        loop {
             match change {
                 Change::Captured {
                     value,
@@ -631,6 +634,10 @@ impl MainView {
                     }
                     removed += ids.len();
                 }
+            }
+            match self.changes.try_recv() {
+                Ok(next) => change = next,
+                Err(_) => break,
             }
         }
         if captures > 0 || removed > 0 {
@@ -664,10 +671,11 @@ impl MainView {
         if self.rows().is_empty() {
             return;
         }
-        if down && self.selected_index() == self.rows().len().checked_sub(1) {
+        let selected = self.selected_index();
+        if down && selected == self.rows().len().checked_sub(1) {
             self.next_page();
         }
-        let next = match self.selected_index() {
+        let next = match selected {
             Some(i) if down => (i + 1).min(self.rows().len() - 1),
             Some(i) => i.saturating_sub(1),
             None => 0,
@@ -779,8 +787,29 @@ impl MainView {
         }
     }
 
+    fn rows_current(&self) -> bool {
+        self.debounce.is_none()
+            && self.displayed.0 == self.effective_query
+            && self.displayed.1 == self.filter
+    }
+
     fn commands(&mut self, ctx: &Context) {
         let editing = self.search_visible && ctx.memory(|mem| mem.has_focus(Id::new(SEARCH)));
+        let editing_this_frame = editing
+            && ctx.input(|input| {
+                input.events.iter().any(|event| match event {
+                    egui::Event::Text(text)
+                    | egui::Event::Paste(text)
+                    | egui::Event::Ime(egui::ImeEvent::Commit(text)) => !text.is_empty(),
+                    egui::Event::Cut
+                    | egui::Event::Key {
+                        key: Key::Backspace | Key::Delete,
+                        pressed: true,
+                        ..
+                    } => true,
+                    _ => false,
+                })
+            });
         for command in keys_with_search_focus(ctx, editing) {
             match command {
                 Command::Search => {
@@ -794,7 +823,10 @@ impl MainView {
                     self.close_history(ctx);
                 }
                 command => {
-                    if let Some(id) = self.selected {
+                    if !editing_this_frame
+                        && self.rows_current()
+                        && let Some(id) = self.selected
+                    {
                         self.execute(
                             id,
                             match command {
@@ -827,22 +859,26 @@ impl MainView {
         let toolbar = TopBottomPanel::top("history-toolbar")
             .frame(
                 Frame::new()
-                    .fill(p.surface)
-                    .inner_margin(egui::Margin::symmetric(12, 5))
+                    .fill(p.chrome)
+                    .inner_margin(egui::Margin::symmetric(11, 5))
                     .stroke(Stroke::new(1.0_f32, p.border)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     for (filter, label) in [
                         (Filter::All, self.tr("全部", "All")),
                         (Filter::Favorites, self.tr("收藏", "Favorites")),
                         (Filter::Pinned, self.tr("置顶", "Pinned")),
                     ] {
                         if ui
-                            .add(Button::selectable(
-                                self.filter == filter,
-                                RichText::new(label).size(13.0),
-                            ))
+                            .add(
+                                Button::selectable(
+                                    self.filter == filter,
+                                    RichText::new(label).size(13.0),
+                                )
+                                .min_size(vec2(0.0, 26.0)),
+                            )
                             .clicked()
                         {
                             self.filter = filter;
@@ -850,34 +886,31 @@ impl MainView {
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new("\u{e711}").font(FontId::new(14.0, icons())),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_text(
-                                self.tr("关闭窗口（继续监听）", "Close window (keep monitoring)"),
-                            )
-                            .clicked()
+                        if toolbar_icon(
+                            ui,
+                            "\u{e711}",
+                            self.tr("关闭窗口（继续监听）", "Close window (keep monitoring)"),
+                            false,
+                            true,
+                        )
+                        .clicked()
                         {
                             crate::diagnostics::event("window_hidden_close_button");
                             self.close_history(ctx);
                         }
                         let pinned = crate::instance::is_pinned();
-                        let mut pin = RichText::new("\u{e718}").font(FontId::new(14.0, icons()));
-                        if pinned {
-                            pin = pin.color(ACCENT);
-                        }
-                        if ui
-                            .add(Button::new(pin).frame(false))
-                            .on_hover_text(if pinned {
+                        if toolbar_icon(
+                            ui,
+                            "\u{e718}",
+                            if pinned {
                                 self.tr("取消固定窗口", "Unpin window")
                             } else {
                                 self.tr("固定窗口，不随失焦收起", "Pin window; keep it open")
-                            })
-                            .clicked()
+                            },
+                            pinned,
+                            true,
+                        )
+                        .clicked()
                         {
                             crate::instance::set_pinned(!pinned);
                             crate::diagnostics::event(if pinned {
@@ -886,29 +919,25 @@ impl MainView {
                                 "window_pinned"
                             });
                         }
-                        let gear =
-                            Button::new(RichText::new("\u{e713}").font(FontId::new(14.0, icons())))
-                                .frame(false);
-                        if ui
-                            .add(gear)
-                            .on_hover_text(self.tr("设置", "Settings"))
+                        if toolbar_icon(ui, "\u{e713}", self.tr("设置", "Settings"), false, true)
                             .clicked()
                         {
                             self.open_settings();
                         }
-                        let search =
-                            Button::new(RichText::new("\u{e721}").font(FontId::new(14.0, icons())))
-                                .frame(false);
                         let label = self.tr("搜索剪贴板", "Search clipboard");
-                        let button = ui.add(search);
-                        button.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
-                        });
-                        if button.on_hover_text(label).clicked() {
+                        if toolbar_icon(ui, "\u{e721}", label, self.search_visible, true).clicked()
+                        {
                             crate::instance::activate_for_input();
                             self.open_search(ctx);
                         }
-                        if let Some(status) = &self.status {
+                        let status = if !self.rows_current()
+                            && (self.search_pending || self.debounce.is_some())
+                        {
+                            Some(self.tr("正在搜索…", "Searching…"))
+                        } else {
+                            self.status.as_deref()
+                        };
+                        if let Some(status) = status {
                             ui.add(
                                 Label::new(RichText::new(status).size(12.0).color(p.muted))
                                     .truncate(),
@@ -930,36 +959,53 @@ impl MainView {
             TopBottomPanel::bottom("history-search")
                 .frame(
                     Frame::new()
-                        .fill(p.surface)
-                        .inner_margin(egui::Margin::symmetric(12, 9))
+                        .fill(p.chrome)
+                        .inner_margin(egui::Margin::symmetric(12, 8))
                         .stroke(Stroke::new(1.0_f32, p.border)),
                 )
                 .show(ctx, |ui| {
-                    let hint = self.tr("搜索剪贴板", "Search clipboard");
-                    let response = ui.add_sized(
-                        [ui.available_width(), 30.0],
-                        TextEdit::singleline(&mut self.query)
-                            .id(Id::new(SEARCH))
-                            .hint_text(hint)
-                            .font(FontId::proportional(14.0)),
-                    );
-                    if response.clicked() && crate::instance::is_passive() {
-                        crate::instance::activate_for_input();
-                        response.request_focus();
-                    }
-                    if response.changed() {
-                        if self.perf_trace {
-                            tracing::info!(
-                                input_bytes = self.query.len(),
-                                egui_dt_ms = ctx.input(|input| input.stable_dt) * 1000.0,
-                                pending = self.search_pending,
-                                "search input frame"
-                            );
+                    ui.horizontal(|ui| {
+                        let hint = self.tr("搜索剪贴板", "Search clipboard");
+                        let response = ui.add_sized(
+                            [(ui.available_width() - 34.0).max(1.0), 30.0],
+                            TextEdit::singleline(&mut self.query)
+                                .id(Id::new(SEARCH))
+                                .hint_text(hint)
+                                .font(FontId::proportional(14.0)),
+                        );
+                        if response.clicked() && crate::instance::is_passive() {
+                            crate::instance::activate_for_input();
+                            response.request_focus();
                         }
-                        self.search_generation = self.search_generation.wrapping_add(1);
-                        self.search_pending = false;
-                        self.debounce = Some(Instant::now() + DEBOUNCE);
-                    }
+                        if response.changed() {
+                            if self.perf_trace {
+                                tracing::info!(
+                                    input_bytes = self.query.len(),
+                                    egui_dt_ms = ctx.input(|input| input.stable_dt) * 1000.0,
+                                    pending = self.search_pending,
+                                    "search input frame"
+                                );
+                            }
+                            self.search_generation = self.search_generation.wrapping_add(1);
+                            self.search_pending = false;
+                            self.debounce = Some(Instant::now() + DEBOUNCE);
+                        }
+                        if toolbar_icon(
+                            ui,
+                            "\u{e894}",
+                            self.tr("清空搜索", "Clear search"),
+                            false,
+                            !self.query.is_empty(),
+                        )
+                        .clicked()
+                        {
+                            self.query.clear();
+                            self.effective_query.clear();
+                            self.debounce = None;
+                            self.refresh(true);
+                            response.request_focus();
+                        }
+                    });
                 });
         }
         CentralPanel::default()
@@ -1056,7 +1102,9 @@ impl MainView {
                 } else {
                     self.hover_text = None;
                 }
-                if let Some((id, action)) = action {
+                if self.rows_current()
+                    && let Some((id, action)) = action
+                {
                     self.selected = Some(id);
                     self.execute(id, action);
                 }
@@ -1284,6 +1332,22 @@ fn keys_with_search_focus(ctx: &Context, editing: bool) -> Vec<Command> {
         })
         .collect()
     })
+}
+
+fn toolbar_icon(
+    ui: &mut Ui,
+    glyph: &str,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    let button = Button::new(RichText::new(glyph).font(FontId::new(14.0, icons())))
+        .min_size(vec2(26.0, 26.0))
+        .selected(selected)
+        .frame(selected);
+    let response = ui.add_enabled(enabled, button);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    response.on_hover_text(label)
 }
 
 fn index_gutter_extra(total: usize) -> f32 {
@@ -1541,6 +1605,134 @@ fn tr<'a>(lang: Language, zh: &'a str, en: &'a str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_search_keyboard_shortcut_does_not_modify_old_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let id = db.capture("old clipboard result", "fixture").unwrap();
+        let config = Config::defaults(dir.path().to_path_buf());
+        let mut view = MainView::new(Store::system().unwrap(), config, db, None).unwrap();
+        view.search_visible = true;
+        view.query = "new query".into();
+        view.debounce = Some(Instant::now() + DEBOUNCE);
+        let ctx = Context::default();
+        let input = egui::RawInput {
+            modifiers: Modifiers::CTRL,
+            events: vec![egui::Event::Key {
+                key: Key::D,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::CTRL,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| view.commands(ctx));
+        assert!(!view.rows()[0].favorite(), "stale result was modified");
+        assert!(view.db.content(id).unwrap().is_some());
+    }
+
+    #[test]
+    fn search_edit_and_shortcut_in_one_frame_cannot_target_old_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.capture("clipboard result", "fixture").unwrap();
+        let config = Config::defaults(dir.path().to_path_buf());
+        let mut view = MainView::new(Store::system().unwrap(), config, db, None).unwrap();
+        let ctx = Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| view.open_search(ctx));
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers: Modifiers::CTRL,
+                events: vec![
+                    egui::Event::Text("new".into()),
+                    egui::Event::Key {
+                        key: Key::D,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::CTRL,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                assert!(ctx.memory(|mem| mem.has_focus(Id::new(SEARCH))));
+                view.commands(ctx);
+            },
+        );
+        assert!(!view.rows()[0].favorite());
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop; registers only temporary Ctrl+Alt+F23/F24"]
+    fn saving_unchanged_config_retries_an_unregistered_shortcut() {
+        assert_eq!(std::env::var("CLIPRUST_TEST_HOTKEY_RECOVERY").as_deref(), Ok("1"));
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let data = dir.path().join("db");
+        let db = Database::open(&data).unwrap();
+        let mut config = Config::defaults(data.clone());
+        config.hotkey = "Ctrl+Alt+F23".into();
+        config.plain_paste_hotkey = "Ctrl+Alt+F24".into();
+        config.listen_enabled = false;
+        let store = Store::new(config_dir, data);
+        let mut view = MainView::new(store, config.clone(), db, None).unwrap();
+        let ctx = Context::default();
+        view.hotkeys = Some(Hotkeys::start(ctx.clone()).unwrap());
+        // Mimic startup when a binding was configured, but failed to register.
+        assert!(view.shortcut.is_none());
+        view.apply_config(&ctx, config.clone()).unwrap();
+        assert_eq!(view.shortcut, Shortcut::parse(&config.hotkey));
+        assert_eq!(
+            view.plain_shortcut,
+            Shortcut::parse(&config.plain_paste_hotkey)
+        );
+    }
+
+    #[test]
+    #[ignore = "manual per-frame hot-path benchmark"]
+    fn idle_update_cost_at_full_page_cache() {
+        use std::hint::black_box;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let id = db.capture("benchmark row", "fixture").unwrap();
+        let config = Config::defaults(dir.path().to_path_buf());
+        let mut view = MainView::new(Store::system().unwrap(), config, db, None).unwrap();
+        let seed = view.rows()[0].clone();
+        for count in [50, 5_000, 100_000] {
+            let batch = (0..count as i64)
+                .map(|i| {
+                    let mut row = seed.clone();
+                    row.id = id + count as i64 - 1 - i;
+                    row
+                })
+                .collect();
+            view.recent = Page::from_batch(batch);
+            view.selected = Some(id);
+            let mut samples = Vec::new();
+            for i in 0..13 {
+                let start = Instant::now();
+                for _ in 0..512 {
+                    black_box(&mut view).receive_changes();
+                }
+                if i != 0 {
+                    samples.push(start.elapsed().as_secs_f64() * 1e6 / 512.0);
+                }
+            }
+            samples.sort_by(f64::total_cmp);
+            assert_eq!(view.selected, Some(id));
+            assert_eq!(view.rows().len(), count);
+            println!(
+                "rows={count} median_us={:.4} min_us={:.4} max_us={:.4}",
+                (samples[5] + samples[6]) / 2.0,
+                samples[0],
+                samples[11]
+            );
+        }
+    }
 
     #[test]
     fn relative_labels_refresh_on_stamp_language_and_minute() {
