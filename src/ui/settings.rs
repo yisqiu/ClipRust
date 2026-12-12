@@ -54,7 +54,7 @@ impl Draft {
         }
         cfg.hotkey = cfg.hotkey.trim().to_owned();
         cfg.plain_paste_hotkey = cfg.plain_paste_hotkey.trim().to_owned();
-        cfg.retention_days = integer(&self.numbers[0], 1, 3650)?;
+        cfg.retention_days = integer(&self.numbers[0], 0, 3650)?;
         cfg.max_items = integer(&self.numbers[1], 100, 100_000)?;
         cfg.max_text_kb = integer(&self.numbers[2], 1, 10_240)?;
         Some(cfg)
@@ -195,10 +195,10 @@ impl Draft {
                             .show(ui, |ui| {
                                 number_field(
                                     ui,
-                                    tr("保存天数", "Keep for (days)"),
+                                    tr("保存天数（0 = 长期）", "Days (0 = no expiry)"),
                                     "days",
                                     &mut self.numbers[0],
-                                    1,
+                                    0,
                                     3650,
                                 );
                                 number_field(
@@ -395,10 +395,18 @@ fn toggle(ui: &mut Ui, label: &str, value: &mut bool, zh: bool) {
 mod tests {
     use super::*;
     #[test]
+    fn zero_retention_is_valid_in_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut draft = Draft::new(Config::defaults(dir.path().to_path_buf()));
+        draft.numbers[0] = "0".into();
+        assert_eq!(draft.validated().unwrap().retention_days, 0);
+    }
+
+    #[test]
     fn settings_draft_checks_every_numeric_boundary_and_path() {
         let dir = tempfile::tempdir().unwrap();
         let mut draft = Draft::new(Config::defaults(dir.path().to_path_buf()));
-        for (index, min, max) in [(0, 1, 3650), (1, 100, 100_000), (2, 1, 10_240)] {
+        for (index, min, max) in [(0, 0, 3650), (1, 100, 100_000), (2, 1, 10_240)] {
             for (text, ok) in [
                 ((min - 1).to_string(), false),
                 (min.to_string(), true),

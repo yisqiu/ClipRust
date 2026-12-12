@@ -491,7 +491,9 @@ impl Database {
         max_items: i64,
     ) -> Result<Vec<i64>> {
         let tx = self.conn.transaction()?;
-        let mut ids = {
+        let mut ids = if retention_days == 0 {
+            Vec::new()
+        } else {
             let mut stmt = tx.prepare("DELETE FROM clips WHERE favorite=0 AND pinned=0 AND last_used_at < ?1 RETURNING id")?;
             stmt.query_map(
                 [now.saturating_sub(retention_days.saturating_mul(DAY_MS))],
@@ -805,6 +807,23 @@ mod tests {
         assert_eq!(db.search("", Filter::All).unwrap()[0].copy_count, 1);
         db.delete(next).unwrap();
         assert!(db.content(next).unwrap().is_none());
+    }
+
+    #[test]
+    fn zero_retention_keeps_ancient_text_but_enforces_the_count_limit() {
+        let (_dir, mut db) = fixture();
+        let id = db.capture("keep ancient clipboard text", "").unwrap();
+        let now = now_ms();
+        db.conn
+            .execute("UPDATE clips SET last_used_at=0 WHERE id=?1", [id])
+            .unwrap();
+        assert_eq!(db.cleanup_at(now, 0, 2).unwrap(), 0);
+        assert!(db.content(id).unwrap().is_some());
+
+        let recent = db.capture("new clipboard text", "").unwrap();
+        assert_eq!(db.cleanup_at(now, 0, 1).unwrap(), 1);
+        assert!(db.content(id).unwrap().is_none());
+        assert!(db.content(recent).unwrap().is_some());
     }
 
     #[test]

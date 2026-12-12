@@ -115,7 +115,10 @@ impl Config {
                 }
             };
         }
-        clamp!(retention_days, 1, 3650);
+        // Zero is an explicit opt-out; invalid negative values still clamp to one.
+        if self.retention_days != 0 {
+            clamp!(retention_days, 1, 3650);
+        }
         clamp!(max_items, 100, 100_000);
         clamp!(max_text_kb, 1, 10_240);
         if !self.storage_dir.is_absolute() {
@@ -347,6 +350,17 @@ mod tests {
         assert_eq!(cfg.window.height, 560.0);
         assert_eq!(cfg.max_items, 5000);
         assert_eq!(cfg.storage_dir, store.default_dir);
+    }
+
+    #[test]
+    fn zero_retention_loads_and_round_trips() {
+        let (_dir, mut store) = fixture();
+        atomic_write(&store.file, b"retention_days=0").unwrap();
+        let (cfg, recovered) = store.load().unwrap();
+        assert!(!recovered);
+        assert_eq!(cfg.retention_days, 0);
+        store.save(cfg).unwrap();
+        assert_eq!(store.load().unwrap().0.retention_days, 0);
     }
 
     #[test]

@@ -37,7 +37,7 @@ Windows x64 版：从 [GitHub Releases](https://github.com/yisqiu/ClipRust/relea
 | --- | --- | --- |
 | `storage_dir` | `%LOCALAPPDATA%\ClipRust` | 数据库绝对目录 |
 | `listen_enabled` | `true` | 监听文本复制 |
-| `retention_days` | `30` | 保留 1–3650 天 |
+| `retention_days` | `30` | 0 表示长期保存（不按时间清理）；1–3650 表示保留天数。最大条数限制仍有效。 |
 | `max_items` | `5000` | 100–100000 条；收藏和置顶记录优先保留 |
 | `max_text_kb` | `1024` | 1–10240 KB，超过限制的文本跳过 |
 | `ignore_blank` | `true` | 忽略纯空白 |
