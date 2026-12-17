@@ -96,7 +96,32 @@ fn test_clipboard_owner() -> io::Result<HWND> {
 }
 
 fn write_plain(text: &str, sequence: Option<u32>) -> io::Result<WriteMarker> {
-    copy_to(clipboard_owner()?, text, sequence)
+    copy_to(clipboard_owner()?, text, sequence, false)
+}
+
+pub(crate) fn repair_wps_echo(owner: HWND, text: &str, sequence: u32) -> io::Result<()> {
+    copy_to(owner, text, Some(sequence), true).map(|_| ())
+}
+
+// Caller holds OpenClipboard. Reject unknown/private formats and enumeration
+// errors rather than losing formatting or an application's privacy flags.
+fn only_plain_text() -> bool {
+    use windows_sys::Win32::System::DataExchange::{CountClipboardFormats, EnumClipboardFormats};
+    let count = unsafe { CountClipboardFormats() };
+    if !(1..=4).contains(&count) {
+        return false;
+    }
+    let mut format = 0;
+    let mut unicode = false;
+    for _ in 0..count {
+        format = unsafe { EnumClipboardFormats(format) };
+        match format {
+            UNICODE_TEXT => unicode = true,
+            1 | 7 | 16 => (), // CF_TEXT, CF_OEMTEXT, CF_LOCALE
+            _ => return false,
+        }
+    }
+    unicode
 }
 
 struct WriteMarker {
@@ -126,7 +151,7 @@ impl WriteMarker {
     }
 }
 
-fn copy_to(owner: HWND, text: &str, sequence: Option<u32>) -> io::Result<WriteMarker> {
+fn copy_to(owner: HWND, text: &str, sequence: Option<u32>, repair: bool) -> io::Result<WriteMarker> {
     static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
     let format = register_format(OWN_WRITE_FORMAT)?;
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
@@ -138,11 +163,14 @@ fn copy_to(owner: HWND, text: &str, sequence: Option<u32>) -> io::Result<WriteMa
     if sequence.is_some_and(|n| clipboard_sequence() != n) {
         return Err(io::Error::other("Clipboard changed before plain paste"));
     }
+    if repair && !only_plain_text() {
+        return Err(io::Error::other("Clipboard contains additional formats"));
+    }
     if unsafe { EmptyClipboard() } == 0 {
         return Err(io::Error::last_os_error());
     }
-    marker.publish(format)?;
     unicode.publish(UNICODE_TEXT)?;
+    marker.publish(format)?;
     // CloseClipboard commits the write and can advance the sequence.
     Ok(WriteMarker { owner, format, token })
 }
@@ -388,6 +416,37 @@ pub(crate) mod tests {
     use super::*;
     use std::ptr::null;
     use windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable;
+
+    #[test]
+    #[ignore = "requires the isolated clipboard fixture"]
+    fn wps_repair_rejects_rich_private_and_replaced_clipboards() {
+        assert_eq!(std::env::var("CLIPRUST_ISOLATED_TEST").as_deref(), Ok("1"));
+        let owner = test_clipboard_owner().unwrap();
+        for name in [
+            "HTML Format",
+            "Rich Text Format",
+            "WPS Spreadsheets 6.0 Format",
+            "ExcludeClipboardContentFromMonitorProcessing",
+            "CanIncludeInClipboardHistory",
+        ] {
+            copy_external_fixture_text("sample").unwrap();
+            let format = register_format(name).unwrap();
+            {
+                let _clipboard = Clipboard::open(owner).unwrap();
+                Transfer::new(&[0; 4]).unwrap().publish(format).unwrap();
+            }
+            let sequence = clipboard_sequence();
+            assert!(repair_wps_echo(owner, "changed", sequence).is_err());
+            assert_eq!(clipboard_sequence(), sequence);
+            assert_ne!(unsafe { IsClipboardFormatAvailable(format) }, 0);
+        }
+        let stale = clipboard_sequence();
+        copy_external_fixture_text("new copy").unwrap();
+        assert!(repair_wps_echo(owner, "changed", stale).is_err());
+        assert_eq!(read_plain_snapshot(clipboard_sequence()).unwrap().unwrap().0, "new copy");
+        repair_wps_echo(owner, "1000", clipboard_sequence()).unwrap();
+        assert_clipboard("1000");
+    }
 
     #[test]
     #[ignore = "requires the isolated clipboard fixture"]

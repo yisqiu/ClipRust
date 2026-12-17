@@ -10,7 +10,7 @@ use std::{
     slice,
     sync::mpsc::{self, Sender},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, HWND},
@@ -40,6 +40,7 @@ struct Formats {
     excluded: u32,
     history: u32,
     own: u32,
+    wps_sheet: u32,
 }
 
 impl Formats {
@@ -48,6 +49,7 @@ impl Formats {
             excluded: register_format("ExcludeClipboardContentFromMonitorProcessing")?,
             history: register_format("CanIncludeInClipboardHistory")?,
             own: register_format(OWN_WRITE_FORMAT)?,
+            wps_sheet: register_format("WPS Spreadsheets 6.0 Format")?,
         })
     }
 }
@@ -65,6 +67,68 @@ pub fn register_format(name: &str) -> io::Result<u32> {
 struct Capture {
     text: String,
     source_app: String,
+}
+
+// Remember only a digest, never a second copy of the cell data. WPS appends
+// a record terminator even when copying a single cell.
+struct WpsCopy {
+    at: Instant,
+    digest: [u8; 32],
+}
+
+impl WpsCopy {
+    fn new(text: &str, at: Instant) -> Self {
+        use sha2::{Digest, Sha256};
+        let value = text.strip_suffix("\r\n").unwrap_or(text);
+        Self {
+            at,
+            digest: Sha256::digest(value).into(),
+        }
+    }
+
+    fn recover<'a>(&self, text: &'a str, now: Instant) -> Option<&'a str> {
+        use sha2::{Digest, Sha256};
+        if now.duration_since(self.at) > Duration::from_secs(2) {
+            return None;
+        }
+        let (line, value) = text.split_once('\n')?;
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let tag = line.strip_prefix('<').unwrap_or(line);
+        let rest = tag
+            .strip_prefix("table border=0 cellpadding=0 cellspacing=0 width=")?
+            .strip_suffix('>')?;
+        if !rest.starts_with(|c: char| c.is_ascii_digit())
+            || rest.contains(['<', '>', '\r'])
+            || value.trim().is_empty()
+        {
+            return None;
+        }
+        let cells = value.strip_suffix("\r\n").unwrap_or(value);
+        (Sha256::digest(cells)[..] == self.digest).then_some(value)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn wps_echo_requires_one_header_matching_cells_and_fresh_copy() {
+    const HEADER: &str = "table border=0 cellpadding=0 cellspacing=0 width=85 style='width:64pt'>";
+    let start = Instant::now();
+    let copy = WpsCopy::new("1000\r\n", start);
+    let sample = format!("{HEADER}\n1000");
+    assert_eq!(copy.recover(&sample, start + Duration::from_millis(875)), Some("1000"));
+    assert_eq!(copy.recover(&sample, start + Duration::from_secs(2)), Some("1000"));
+    assert_eq!(copy.recover(&sample, start + Duration::from_millis(2001)), None);
+    for text in [
+        "1000", HEADER, "table\n1000", "<table>\n1000",
+        &format!("{HEADER}\n1001"), &format!("{HEADER}\n1000 "),
+        &format!("{HEADER}\n1000\n"), &format!("{HEADER}\n\n1000"),
+        &format!("{HEADER}<td>\n1000"),
+    ] {
+        assert_eq!(copy.recover(text, start), None);
+    }
+    let cells = "甲\t😀\r\n乙\t 42 ";
+    let copy = WpsCopy::new(cells, start);
+    assert_eq!(copy.recover(&format!("<{HEADER}\r\n{cells}"), start), Some(cells));
 }
 
 pub struct Monitor {
@@ -193,6 +257,7 @@ impl Listener {
 
     fn run(&self, sender: Sender<Capture>, max_bytes: usize, ignore_blank: bool) {
         let mut sequence = unsafe { GetClipboardSequenceNumber() };
+        let mut wps = None;
         let mut message = MSG::default();
         loop {
             let rc = unsafe { GetMessageW(&mut message, null_mut(), 0, 0) };
@@ -203,7 +268,7 @@ impl Listener {
                 break;
             }
             if message.hwnd == self.hwnd && message.message == WM_CLIPBOARDUPDATE {
-                if let Some(capture) = self.capture(&mut sequence, max_bytes, ignore_blank)
+                if let Some(capture) = self.capture(&mut sequence, max_bytes, ignore_blank, &mut wps)
                     && sender.send(capture).is_err()
                 {
                     break;
@@ -217,7 +282,13 @@ impl Listener {
         }
     }
 
-    fn capture(&self, previous: &mut u32, max_bytes: usize, ignore_blank: bool) -> Option<Capture> {
+    fn capture(
+        &self,
+        previous: &mut u32,
+        max_bytes: usize,
+        ignore_blank: bool,
+        wps: &mut Option<WpsCopy>,
+    ) -> Option<Capture> {
         if unsafe { GetClipboardSequenceNumber() } == *previous {
             return None;
         }
@@ -225,6 +296,7 @@ impl Listener {
         let clipboard = match Clipboard::open(self.hwnd) {
             Ok(clipboard) => clipboard,
             Err(error) => {
+                *wps = None;
                 tracing::warn!(%error, "clipboard was busy after retries");
                 return None;
             }
@@ -234,6 +306,9 @@ impl Listener {
             return None;
         }
         *previous = sequence;
+        // Only the very next distinct write can be a corrupted echo.
+        let prior = wps.take();
+        let now = Instant::now();
         let owner = process_for_window(unsafe { GetClipboardOwner() });
         let self_owned = owner == Some(std::process::id());
         let hidden = available(self.formats.excluded)
@@ -242,6 +317,7 @@ impl Listener {
         if self_owned || hidden || !available(UNICODE_TEXT) {
             return None;
         }
+        let native_sheet = available(self.formats.wps_sheet);
         let text = read_text(max_bytes);
         // Rendering a delayed format can advance the clipboard sequence.
         *previous = unsafe { GetClipboardSequenceNumber() };
@@ -250,9 +326,25 @@ impl Listener {
         if text.is_empty() || (ignore_blank && text.trim().is_empty()) {
             return None;
         }
-        let source_app = active
-            .and_then(executable_name)
-            .or_else(|| owner.and_then(executable_name))
+        let writer = owner.and_then(executable_name);
+        if native_sheet && writer.as_deref().is_some_and(|exe| {
+            exe.eq_ignore_ascii_case("et.exe") || exe.eq_ignore_ascii_case("wps.exe")
+        }) {
+            *wps = Some(WpsCopy::new(&text, now));
+        } else if let Some(value) = prior.as_ref().and_then(|p| p.recover(&text, Instant::now())) {
+            // Recheck sequence and formats under the write lock. Never touch a
+            // native/rich copy or send keystrokes. The original is already saved.
+            match crate::paste::repair_wps_echo(self.hwnd, value, *previous) {
+                Ok(()) => {
+                    tracing::info!(writer = ?writer, "repaired WPS plain-text table echo");
+                    crate::diagnostics::event("wps_plain_echo_repaired");
+                    return None;
+                }
+                Err(error) => tracing::debug!(%error, "WPS echo left intact"),
+            }
+        }
+        let source_app = writer
+            .or_else(|| active.and_then(executable_name))
             .unwrap_or_default();
         Some(Capture { text, source_app })
     }
