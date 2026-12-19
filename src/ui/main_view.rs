@@ -222,7 +222,9 @@ impl MainView {
         }
     }
 
-    fn show_passive(&self, ctx: &Context) {
+    fn show_passive(&mut self, ctx: &Context) {
+        // A fast re-open can arrive before egui observes the hidden frame.
+        self.reset_history_filter();
         // Win32 shows the HWND immediately; keep winit's visibility state in sync.
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
     }
@@ -236,7 +238,7 @@ impl MainView {
             && self.settings.is_none()
         {
             crate::diagnostics::event("window_hidden_focus_lost");
-            self.trim_recent();
+            self.finish_history_session();
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
         self.was_focused = focused;
@@ -568,13 +570,12 @@ impl MainView {
         }
     }
 
-    fn trim_recent(&mut self) {
+    fn finish_history_session(&mut self) {
+        self.reset_history_filter();
         let before = self.recent.capacity();
         self.recent.shrink_to_head();
-        if self.alternative.is_none() {
-            self.scroll_next = Some(0.0);
-            self.ensure_selection(0);
-        }
+        self.scroll_next = Some(0.0);
+        self.ensure_selection(0);
         if self.recent.capacity() < before {
             tracing::info!(
                 before,
@@ -765,7 +766,7 @@ impl MainView {
                         .into(),
                 );
             } else if !pinned {
-                self.trim_recent();
+                self.finish_history_session();
             }
         } else {
             self.status = Some(self.tr("已复制", "Copied").into());
@@ -778,13 +779,19 @@ impl MainView {
         ctx.memory_mut(|mem| mem.request_focus(Id::new(SEARCH)));
     }
 
-    fn close_search(&mut self) {
-        if std::mem::take(&mut self.search_visible) {
-            self.debounce = None;
-            self.query.clear();
-            self.effective_query.clear();
-            self.refresh(true);
+    fn reset_history_filter(&mut self) {
+        if self.filter != Filter::All || self.search_visible {
+            self.filter = Filter::All;
+            self.close_search();
         }
+    }
+
+    fn close_search(&mut self) {
+        self.search_visible = false;
+        self.debounce = None;
+        self.query.clear();
+        self.effective_query.clear();
+        self.refresh(true);
     }
 
     fn rows_current(&self) -> bool {
@@ -844,9 +851,8 @@ impl MainView {
     }
 
     fn close_history(&mut self, ctx: &Context) {
-        self.close_search();
         crate::hotkey::arm_search(false);
-        self.trim_recent();
+        self.finish_history_session();
         crate::instance::set_pinned(false);
         crate::instance::hide_own_window();
         self.settings = None;
@@ -1201,8 +1207,7 @@ impl eframe::App for MainView {
         self.handle_blur(ctx);
         let visible = crate::instance::is_own_window_visible();
         if self.native_visible && !visible {
-            self.close_search();
-            self.trim_recent();
+            self.finish_history_session();
         }
         self.native_visible = visible;
         let mut retry = None;
@@ -1842,6 +1847,60 @@ mod tests {
             max_ms
         );
         assert!(max_ms < 50.0, "input frame exceeded 50 ms");
+    }
+
+    #[test]
+    fn reopening_favorites_or_pinned_restores_cached_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let favorite = db.capture("favorite", "fixture").unwrap();
+        let pinned = db.capture("pinned", "fixture").unwrap();
+        db.capture("ordinary", "fixture").unwrap();
+        db.set_favorite(favorite, true).unwrap();
+        db.set_pinned(pinned, true).unwrap();
+        let config = Config::defaults(dir.path().to_path_buf());
+        let mut view = MainView::new(Store::system().unwrap(), config, db, None).unwrap();
+        let ctx = Context::default();
+        let reads = view.db.select_count();
+        for (filter, expected) in [(Filter::Favorites, favorite), (Filter::Pinned, pinned)] {
+            view.filter = filter;
+            view.refresh(true);
+            await_search(&mut view);
+            assert_eq!(view.rows().len(), 1);
+            assert_eq!(view.selected, Some(expected));
+            view.finish_history_session();
+            view.show_passive(&ctx);
+            assert_eq!(view.filter, Filter::All);
+            assert!(view.rows_current() && view.alternative.is_none());
+            assert_eq!(view.rows().len(), 3);
+            assert_eq!(view.selected, Some(pinned));
+            assert_eq!(view.scroll_next, Some(0.0));
+        }
+        assert_eq!(view.db.select_count(), reads);
+    }
+
+    #[test]
+    fn quick_reopen_invalidates_pending_filter_but_closing_search_keeps_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.capture("ordinary", "fixture").unwrap();
+        let config = Config::defaults(dir.path().to_path_buf());
+        let mut view = MainView::new(Store::system().unwrap(), config, db, None).unwrap();
+        view.filter = Filter::Favorites;
+        view.search_visible = true;
+        view.close_search();
+        assert_eq!(view.filter, Filter::Favorites);
+        assert!(view.search_pending);
+        let generation = view.search_generation;
+        view.search_visible = true;
+        view.query = "x".into();
+        view.debounce = Some(Instant::now());
+        view.show_passive(&Context::default());
+        assert_ne!(view.search_generation, generation);
+        assert!(!view.search_pending && !view.search_visible);
+        assert!(view.rows_current() && view.query.is_empty());
+        assert_eq!(view.filter, Filter::All);
+        assert_eq!(view.rows().len(), 1);
     }
 
     #[test]
