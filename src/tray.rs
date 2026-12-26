@@ -206,7 +206,13 @@ impl TrayWindow {
             }
         }
         let taskbar = unsafe { FindWindowW(windows_sys::w!("Shell_TrayWnd"), null()) };
-        let dpi = unsafe { GetDpiForWindow(if taskbar.is_null() { self.hwnd } else { taskbar }) };
+        let dpi = unsafe {
+            GetDpiForWindow(if taskbar.is_null() {
+                self.hwnd
+            } else {
+                taskbar
+            })
+        };
         if dpi == 0 { 96 } else { dpi }
     }
 
@@ -219,14 +225,23 @@ impl TrayWindow {
         // Load the nearest embedded resource size to the tray's small-icon metric.
         let module = unsafe { GetModuleHandleW(null()) };
         let icon = unsafe {
-            LoadImageW(module, std::ptr::without_provenance(1), IMAGE_ICON, size, size, 0)
+            LoadImageW(
+                module,
+                std::ptr::without_provenance(1),
+                IMAGE_ICON,
+                size,
+                size,
+                0,
+            )
         };
         if icon.is_null() {
             return Err(io::Error::last_os_error());
         }
         let old = std::mem::replace(&mut self.icon, icon);
         if !old.is_null() {
-            unsafe { DestroyIcon(old); }
+            unsafe {
+                DestroyIcon(old);
+            }
         }
         self.icon_size = size;
         tracing::info!(dpi, size, "notification area icon size updated");
@@ -248,7 +263,9 @@ impl TrayWindow {
         let _ = unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data) };
         self.installed = true;
         self.retries_left = 0;
-        unsafe { KillTimer(self.hwnd, RETRY_TIMER); }
+        unsafe {
+            KillTimer(self.hwnd, RETRY_TIMER);
+        }
         crate::diagnostics::event("tray_icon_ready");
         true
     }
@@ -256,7 +273,9 @@ impl TrayWindow {
     fn restart_install(&mut self) {
         self.installed = false;
         self.retries_left = 0;
-        unsafe { KillTimer(self.hwnd, RETRY_TIMER); }
+        unsafe {
+            KillTimer(self.hwnd, RETRY_TIMER);
+        }
         if !self.install() {
             if unsafe { SetTimer(self.hwnd, RETRY_TIMER, RETRY_INTERVAL_MS, None) } != 0 {
                 self.retries_left = RETRY_LIMIT;
@@ -273,7 +292,9 @@ impl TrayWindow {
         }
         self.retries_left -= 1;
         if !self.install() && self.retries_left == 0 {
-            unsafe { KillTimer(self.hwnd, RETRY_TIMER); }
+            unsafe {
+                KillTimer(self.hwnd, RETRY_TIMER);
+            }
             tracing::warn!("notification area icon unavailable after 30 retries");
             crate::diagnostics::event("tray_icon_retry_exhausted");
         }
@@ -291,7 +312,13 @@ impl TrayWindow {
         }
     }
 
-    fn run(&mut self, send: Sender<Action>, state: &MenuState, ctx: &Context, running: SharedConfig) {
+    fn run(
+        &mut self,
+        send: Sender<Action>,
+        state: &MenuState,
+        ctx: &Context,
+        running: SharedConfig,
+    ) {
         // The rendezvous in Tray::start has already returned. A slow or
         // starting shell must not delay application and hotkey startup.
         self.restart_install();
@@ -433,17 +460,40 @@ impl Drop for TrayWindow {
         }
     }
 }
+fn session_ending(msg: u32, confirmed: WPARAM) -> bool {
+    msg == WM_ENDSESSION && confirmed != 0
+}
+
 unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if session_ending(msg, w) {
+        // The shell can terminate us immediately after this callback returns.
+        crate::diagnostics::finish("exit_windows_session");
+        return 0;
+    }
     if msg != 0 && TASKBAR_CREATED.get().copied() == Some(msg) {
         unsafe {
             PostMessageW(window, TRAY_REFRESH, 0, 0);
         }
     } else if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE) {
-        unsafe { PostMessageW(window, TRAY_DPI, 0, 0); }
+        unsafe {
+            PostMessageW(window, TRAY_DPI, 0, 0);
+        }
     }
     unsafe { DefWindowProcW(window, msg, w, l) }
 }
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_queries_and_canceled_logoffs_keep_session_active() {
+        assert!(!session_ending(WM_QUERYENDSESSION, 1));
+        assert!(!session_ending(WM_ENDSESSION, 0));
+        assert!(session_ending(WM_ENDSESSION, 1));
+    }
 }

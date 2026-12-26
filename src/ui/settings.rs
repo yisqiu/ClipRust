@@ -103,6 +103,7 @@ impl Draft {
                     parts.push(key.name());
                     let candidate = parts.join("+");
                     if Shortcut::parse(&candidate).is_some() {
+                        self.error = None;
                         if plain {
                             self.config.plain_paste_hotkey = candidate;
                         } else {
@@ -110,6 +111,15 @@ impl Draft {
                         }
                         input.events.remove(index);
                         self.recording = None;
+                    } else if candidate.eq_ignore_ascii_case("Ctrl+V") {
+                        self.error = Some(
+                            tr(
+                                "Ctrl+V 已保留给系统粘贴，请选择其他组合",
+                                "Ctrl+V is reserved for paste. Choose another shortcut.",
+                            )
+                            .into(),
+                        );
+                        input.events.remove(index);
                     }
                 }
             });
@@ -301,10 +311,19 @@ impl Draft {
                                     if Shortcut::parse(binding).is_none() {
                                         ui.end_row();
                                         ui.label("");
-                                        ui.label(tr(
-                                            "例如 Alt+V 或 Win+V",
-                                            "Examples: Alt+V or Win+V",
-                                        ));
+                                        ui.label(
+                                            if binding.trim().eq_ignore_ascii_case("Ctrl+V") {
+                                                tr(
+                                                    "Ctrl+V 已保留给系统粘贴",
+                                                    "Ctrl+V is reserved for paste",
+                                                )
+                                            } else {
+                                                tr(
+                                                    "例如 Alt+V 或 Win+V",
+                                                    "Examples: Alt+V or Win+V",
+                                                )
+                                            },
+                                        );
                                     }
                                     ui.end_row();
                                 }

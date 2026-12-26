@@ -50,7 +50,10 @@ impl Palette {
 }
 
 pub fn icons() -> FontFamily {
-    FontFamily::Name("win-icons".into())
+    static ICONS: OnceLock<FontFamily> = OnceLock::new();
+    ICONS
+        .get_or_init(|| FontFamily::Name("win-icons".into()))
+        .clone()
 }
 
 pub fn apply(ctx: &Context, theme: Theme) {

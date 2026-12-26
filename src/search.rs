@@ -23,13 +23,13 @@ pub struct Reply {
 }
 
 pub struct Search {
-    send: Sender<Query>,
+    send: Sender<Option<Query>>,
     pub replies: Receiver<Reply>,
 }
 
 impl Search {
     pub fn start(ctx: Context) -> std::io::Result<Self> {
-        let (send, queries) = mpsc::channel::<Query>();
+        let (send, queries) = mpsc::channel::<Option<Query>>();
         let (results, replies) = mpsc::channel();
         std::thread::Builder::new()
             .name("cliprust-search".into())
@@ -39,6 +39,10 @@ impl Search {
                     while let Ok(latest) = queries.try_recv() {
                         query = latest;
                     }
+                    let Some(query) = query else {
+                        reader = None;
+                        continue;
+                    };
                     let rows = (|| {
                         if !matches!(&reader, Some((path, _)) if path == &query.directory) {
                             reader = Some((
@@ -63,7 +67,12 @@ impl Search {
     }
 
     pub fn submit(&self, query: Query) -> bool {
-        self.send.send(query).is_ok()
+        self.send.send(Some(query)).is_ok()
+    }
+
+    // Drop the read connection (and its mapped history) without blocking the UI.
+    pub fn release_reader(&self) {
+        let _ = self.send.send(None);
     }
 }
 

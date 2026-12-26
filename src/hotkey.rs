@@ -26,8 +26,7 @@ use windows_sys::Win32::{
             MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
             UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP,
             WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT,
-            WM_RBUTTONDOWN,
-            WindowFromPoint,
+            WM_RBUTTONDOWN, WindowFromPoint,
         },
     },
 };
@@ -45,14 +44,18 @@ static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 pub fn window_visibility_changed(visible: bool) {
     let tid = HOOK_THREAD.load(Ordering::Acquire);
     if tid != 0 {
-        unsafe { PostThreadMessageW(tid, UPDATE_INPUT_HOOKS, usize::from(visible), 0); }
+        unsafe {
+            PostThreadMessageW(tid, UPDATE_INPUT_HOOKS, usize::from(visible), 0);
+        }
     }
 }
 
 pub fn summon_from_instance() {
     let tid = HOOK_THREAD.load(Ordering::Acquire);
     if tid != 0 {
-        unsafe { PostThreadMessageW(tid, SUMMON_INSTANCE, 0, 0); }
+        unsafe {
+            PostThreadMessageW(tid, SUMMON_INSTANCE, 0, 0);
+        }
     }
 }
 
@@ -211,7 +214,9 @@ impl Shortcut {
             }
             modifiers |= next;
         }
-        (modifiers != 0).then_some(Self { modifiers, key })
+        // Both paste paths inject Ctrl+V. Registering it would intercept our own paste.
+        (modifiers != 0 && !(modifiers == MOD_CONTROL && key == u32::from(b'V')))
+            .then_some(Self { modifiers, key })
     }
 }
 
@@ -233,6 +238,7 @@ enum PasteJob {
 
 #[derive(Default)]
 struct InputHooks {
+    foreground: HWINEVENTHOOK,
     mouse: HHOOK,
     keyboard: HHOOK,
     visible: bool,
@@ -246,22 +252,44 @@ impl InputHooks {
         self.visible = visible;
         if visible {
             let module = unsafe { GetModuleHandleW(null_mut()) };
+            self.foreground = unsafe {
+                SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    null_mut(),
+                    Some(foreground_changed),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                )
+            };
+            if self.foreground.is_null() {
+                tracing::warn!(error = %io::Error::last_os_error(), "foreground observer unavailable");
+            }
             self.mouse = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(outside_click), module, 0) };
             if self.mouse.is_null() {
                 tracing::warn!(error = %io::Error::last_os_error(), "outside click observer unavailable");
             }
-            self.keyboard = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(type_to_search), module, 0) };
+            self.keyboard =
+                unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(type_to_search), module, 0) };
             if self.keyboard.is_null() {
                 tracing::warn!(error = %io::Error::last_os_error(), "type-to-search observer unavailable");
             }
-            let _ = events.send(PasteJob::Event(if self.mouse.is_null() || self.keyboard.is_null() {
-                "input_hooks_install_failed"
-            } else {
-                "input_hooks_installed"
-            }));
+            let _ = events.send(PasteJob::Event(
+                if self.mouse.is_null() || self.keyboard.is_null() || self.foreground.is_null() {
+                    "input_hooks_install_failed"
+                } else {
+                    "input_hooks_installed"
+                },
+            ));
         } else {
             arm_search(false);
             let mut removed = true;
+            let foreground = std::mem::replace(&mut self.foreground, null_mut());
+            if !foreground.is_null() && unsafe { UnhookWinEvent(foreground) } == 0 {
+                tracing::warn!(error = %io::Error::last_os_error(), "foreground observer removal failed");
+                removed = false;
+            }
             for hook in [&mut self.keyboard, &mut self.mouse] {
                 let handle = std::mem::replace(hook, null_mut());
                 if !handle.is_null() && unsafe { UnhookWindowsHookEx(handle) } == 0 {
@@ -293,16 +321,19 @@ impl Hotkeys {
         let (activations, activated) = mpsc::channel();
         let (ready, ready_rx) = mpsc::sync_channel(1);
         let (paste_tx, paste_rx) = mpsc::channel();
-        let paste_thread = thread::Builder::new()
-            .name("cliprust-paste".into())
-            .spawn(move || {
-                while let Ok(job) = paste_rx.recv() {
-                    match job {
-                        PasteJob::Plain(trigger, target, sequence) => paste::paste_plain(trigger, target, sequence),
-                        PasteJob::Event(event) => crate::diagnostics::event(event),
+        let paste_thread =
+            thread::Builder::new()
+                .name("cliprust-paste".into())
+                .spawn(move || {
+                    while let Ok(job) = paste_rx.recv() {
+                        match job {
+                            PasteJob::Plain(trigger, target, sequence) => {
+                                paste::paste_plain(trigger, target, sequence)
+                            }
+                            PasteJob::Event(event) => crate::diagnostics::event(event),
+                        }
                     }
-                }
-            })?;
+                })?;
         let thread = thread::Builder::new()
             .name("cliprust-hotkey".into())
             .spawn(move || {
@@ -317,13 +348,6 @@ impl Hotkeys {
                     return;
                 }
                 let mut input_hooks = InputHooks::default();
-                let foreground_hook = unsafe { SetWinEventHook(
-                    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, null_mut(),
-                    Some(foreground_changed), 0, 0, WINEVENT_OUTOFCONTEXT,
-                ) };
-                if foreground_hook.is_null() {
-                    tracing::warn!(error = %io::Error::last_os_error(), "foreground observer unavailable");
-                }
                 let mut current: [Option<(Shortcut, i32)>; 2] = [None; 2];
                 while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
                     match msg.message {
@@ -331,7 +355,8 @@ impl Hotkeys {
                         SUMMON_INSTANCE => {
                             let target = paste::previous_window();
                             instance::summon_own_window();
-                            let _ = paste_tx.send(PasteJob::Event("window_summoned_second_instance"));
+                            let _ =
+                                paste_tx.send(PasteJob::Event("window_summoned_second_instance"));
                             let _ = activations.send(Invocation::Show(target));
                             instance::wake_ui(&ctx);
                         }
@@ -341,24 +366,32 @@ impl Hotkeys {
                             let _ = activations.send(Invocation::Hide);
                             crate::instance::wake_ui(&ctx);
                         }
-                        FOREGROUND_CHANGED if instance::dismiss_on_outside_click()
-                            && instance::passive_owner_changed() =>
+                        FOREGROUND_CHANGED
+                            if instance::dismiss_on_outside_click()
+                                && instance::passive_owner_changed() =>
                         {
                             instance::hide_own_window();
-                            let _ = paste_tx.send(PasteJob::Event("window_hidden_foreground_changed"));
+                            let _ =
+                                paste_tx.send(PasteJob::Event("window_hidden_foreground_changed"));
                             let _ = activations.send(Invocation::Hide);
                             crate::instance::wake_ui(&ctx);
                         }
                         TYPE_TO_SEARCH => {
                             let packed = msg.wParam as u32;
-                            let key = SearchKey { owner: msg.lParam, vk: (packed & 0xff) as u16,
-                                scan: ((packed >> 8) & 0xffff) as u16, extended: packed >> 24 != 0 };
+                            let key = SearchKey {
+                                owner: msg.lParam,
+                                vk: (packed & 0xff) as u16,
+                                scan: ((packed >> 8) & 0xffff) as u16,
+                                extended: packed >> 24 != 0,
+                            };
                             if activations.send(Invocation::Search(key)).is_ok() {
                                 crate::instance::wake_ui(&ctx);
                             }
                         }
                         CHANGE => {
-                            if let Ok((action, want, reply)) = command_rx.try_recv() {
+                            // The sole caller waits for its reply. Earlier requests can only
+                            // be abandoned ones whose PostThreadMessageW failed.
+                            if let Some((action, want, reply)) = command_rx.try_iter().last() {
                                 let result = replace(
                                     &mut current[action as usize],
                                     want,
@@ -375,7 +408,8 @@ impl Hotkeys {
                             let target = paste::previous_window();
                             let invocation = match instance::toggle_from_hotkey() {
                                 instance::Toggle::Show => {
-                                    let _ = paste_tx.send(PasteJob::Event("window_summoned_hotkey"));
+                                    let _ =
+                                        paste_tx.send(PasteJob::Event("window_summoned_hotkey"));
                                     Invocation::Show(target)
                                 }
                                 instance::Toggle::Hide => {
@@ -394,15 +428,16 @@ impl Hotkeys {
                             {
                                 let sequence = paste::clipboard_sequence();
                                 if sequence != 0 {
-                                    let _ = paste_tx.send(PasteJob::Plain(key.key as u16, target, sequence));
+                                    let _ = paste_tx.send(PasteJob::Plain(
+                                        key.key as u16,
+                                        target,
+                                        sequence,
+                                    ));
                                 }
                             }
                         }
                         _ => {}
                     }
-                }
-                if !foreground_hook.is_null() {
-                    unsafe { UnhookWinEvent(foreground_hook); }
                 }
                 HOOK_THREAD.store(0, Ordering::Release);
                 input_hooks.set_visible(false, &paste_tx);
@@ -499,10 +534,14 @@ mod tests {
             vk: 65,
             scan: 30,
             extended: false,
-        })).unwrap();
+        }))
+        .unwrap();
         tx.send(Invocation::Hide).unwrap();
 
-        assert!(matches!(hotkeys.next_invocation(), Some(Invocation::Show(None))));
+        assert!(matches!(
+            hotkeys.next_invocation(),
+            Some(Invocation::Show(None))
+        ));
         assert!(matches!(hotkeys.next_invocation(), Some(Invocation::Search(key)) if key.vk == 65));
         assert!(matches!(hotkeys.next_invocation(), Some(Invocation::Hide)));
         assert!(hotkeys.next_invocation().is_none());
@@ -524,7 +563,15 @@ mod tests {
                 key: 0x87
             })
         );
-        for bad in ["V", "Ctrl+Ctrl+A", "Meta+F3", "Alt+F25", "Alt+", "Alt+开"] {
+        for bad in [
+            "V",
+            "Ctrl+v",
+            "Ctrl+Ctrl+A",
+            "Meta+F3",
+            "Alt+F25",
+            "Alt+",
+            "Alt+开",
+        ] {
             assert!(Shortcut::parse(bad).is_none(), "{bad}");
         }
     }

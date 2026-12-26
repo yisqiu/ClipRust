@@ -353,13 +353,13 @@ impl Database {
         let (pinned, stamp, id) = after.unwrap_or_default();
         let mut statement = conn.prepare_cached(&sql)?;
         let render = |r: &rusqlite::Row<'_>| {
-            let text: String = r.get(4)?;
+            let text = r.get_ref(4)?.as_str()?;
             Ok(RowLite::new(
                 r.get(0)?,
                 r.get(1)?,
                 r.get(2)?,
                 r.get(3)?,
-                &text,
+                text,
             ))
         };
         let result = if fast_reject {
@@ -502,10 +502,12 @@ impl Database {
             .collect::<rusqlite::Result<Vec<i64>>>()?
         };
         {
+            // Walk only the excess from the oldest end of clips_order. If
+            // protected clips alone exceed the cap, all others are eligible.
             let mut stmt = tx.prepare(
                 "DELETE FROM clips WHERE id IN (
-                    SELECT id FROM clips WHERE favorite=0 AND pinned=0 ORDER BY last_used_at DESC,id DESC
-                    LIMIT -1 OFFSET max(0, ?1-(SELECT count(*) FROM clips WHERE favorite=1 OR pinned=1))
+                    SELECT id FROM clips WHERE favorite=0 AND pinned=0 ORDER BY last_used_at ASC,id ASC
+                    LIMIT max(0, (SELECT count(*) FROM clips) - ?1)
                 ) RETURNING id"
             )?;
             for id in stmt.query_map([max_items], |r| r.get::<_, i64>(0))? {
@@ -556,6 +558,25 @@ impl CleanupWorker {
         Self::start_inner(dir, retention_days, max_items, interval, None)
     }
 
+    fn cleanup_once(
+        dir: &Path,
+        retention_days: i64,
+        max_items: i64,
+        notify: Option<&(crate::history::Feed, eframe::egui::Context)>,
+    ) -> Result<usize> {
+        // Scope the write guard to one attempt, including publication. An
+        // error must never hold it through the worker's one-hour wait.
+        let order = notify.map(|(feed, _)| feed.write_order());
+        let ids = Database::open(dir)?.cleanup_ids_at(now_ms(), retention_days, max_items)?;
+        let removed = ids.len();
+        let repaint = notify.and_then(|(feed, ctx)| feed.removed(ids).then_some(ctx));
+        drop(order);
+        if let Some(ctx) = repaint {
+            crate::instance::wake_ui(ctx);
+        }
+        Ok(removed)
+    }
+
     fn start_inner(
         dir: std::path::PathBuf,
         retention_days: i64,
@@ -570,23 +591,9 @@ impl CleanupWorker {
             .spawn(move || {
                 let mut first = true;
                 loop {
-                    let order = notify.as_ref().map(|(feed, _)| feed.write_order());
-                    let result = Database::open(&dir)
-                        .and_then(|mut db| db.cleanup_ids_at(now_ms(), retention_days, max_items));
-                    match result {
-                        Ok(ids) => {
-                            tracing::info!(
-                                removed = ids.len(),
-                                first,
-                                "background database cleanup finished"
-                            );
-                            let repaint = notify
-                                .as_ref()
-                                .and_then(|(feed, ctx)| feed.removed(ids).then_some(ctx));
-                            drop(order);
-                            if let Some(ctx) = repaint {
-                                crate::instance::wake_ui(ctx);
-                            }
+                    match Self::cleanup_once(&dir, retention_days, max_items, notify.as_ref()) {
+                        Ok(removed) => {
+                            tracing::info!(removed, first, "background database cleanup finished");
                         }
                         Err(error) => {
                             tracing::error!(%error, first, "background database cleanup failed")
@@ -907,6 +914,43 @@ mod tests {
         assert_eq!(one.last_used_at, future + 1);
         assert_eq!(two.last_used_at, future + 2);
         assert_eq!(first.touch(one.id).unwrap(), future + 3);
+    }
+
+    #[test]
+    fn cleanup_only_drops_excess_rows_in_reverse_display_order() {
+        let (_dir, mut db) = fixture();
+        let favorite = db.capture("favorite", "").unwrap();
+        let pinned = db.capture("both", "").unwrap();
+        let oldest = db.capture("tied older id", "").unwrap();
+        let newer = db.capture("tied newer id", "").unwrap();
+        db.set_favorite(favorite, true).unwrap();
+        db.set_favorite(pinned, true).unwrap();
+        db.set_pinned(pinned, true).unwrap();
+        db.conn
+            .execute("UPDATE clips SET last_used_at=42", [])
+            .unwrap();
+        for cap in [5, 4] {
+            assert!(db.cleanup_ids_at(100, 0, cap).unwrap().is_empty());
+        }
+        assert_eq!(db.cleanup_ids_at(100, 0, 3).unwrap(), [oldest]);
+        assert_eq!(db.cleanup_ids_at(100, 0, 1).unwrap(), [newer]);
+        assert!(db.cleanup_ids_at(100, 0, 1).unwrap().is_empty());
+        assert!(db.content(favorite).unwrap().is_some());
+        assert!(db.content(pinned).unwrap().is_some());
+    }
+
+    #[test]
+    fn failed_cleanup_releases_writer_before_waiting() {
+        let (dir, db) = fixture();
+        let (feed, changes) = crate::history::Feed::channel();
+        let notify = (feed, eframe::egui::Context::default());
+        let invalid_dir = dir.path().join(DATABASE);
+        assert!(CleanupWorker::cleanup_once(&invalid_dir, 1, 100, Some(&notify)).is_err());
+        assert!(notify.0.try_write_order().is_some());
+        db.conn.execute("DROP TABLE clips", []).unwrap();
+        assert!(CleanupWorker::cleanup_once(dir.path(), 1, 100, Some(&notify)).is_err());
+        assert!(notify.0.try_write_order().is_some());
+        assert!(changes.try_recv().is_err());
     }
 
     #[test]

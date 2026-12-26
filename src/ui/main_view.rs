@@ -1,4 +1,7 @@
-use super::settings::{Decision, Draft};
+use super::{
+    preview::FullPreview,
+    settings::{Decision, Draft},
+};
 use crate::runtime::{RunningConfig, SharedConfig};
 use crate::tray::{Action as TrayAction, Tray};
 use crate::{
@@ -87,7 +90,7 @@ pub struct MainView {
     visible: Range<usize>,
     scroll_next: Option<f32>,
     hover_text: Option<(i64, String)>,
-    full_preview: Option<String>,
+    full_preview: Option<FullPreview>,
     target: Option<paste::Target>,
     relative: RelativeTimes,
     trace_frames: bool,
@@ -225,6 +228,8 @@ impl MainView {
     fn show_passive(&mut self, ctx: &Context) {
         // A fast re-open can arrive before egui observes the hidden frame.
         self.reset_history_filter();
+        self.clear_previews();
+        self.select_after_search(true);
         // Win32 shows the HWND immediately; keep winit's visibility state in sync.
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
     }
@@ -319,23 +324,49 @@ impl MainView {
         // Drain pending writes before copying a database to another directory.
         let shared = self.running.clone();
         let mut running = shared.lock().expect("config mutex poisoned");
-        running.monitor = None;
-        self.cleanup = None;
-        if let Err(error) = running.store.save(next.clone()) {
-            drop(running);
-            self.restore_shortcuts(previous_shortcuts);
-            if autostart_changed
-                && let Err(rollback) = system_settings::set_autostart(old.autostart)
-            {
-                tracing::error!(%rollback,"could not restore autostart");
+        let restart_monitor = storage_changed
+            || old.listen_enabled != next.listen_enabled
+            || old.ignore_blank != next.ignore_blank
+            || old.max_text_kb != next.max_text_kb
+            || next.listen_enabled != running.monitor.is_some();
+        let restart_cleanup = storage_changed
+            || self.cleanup.is_none()
+            || old.retention_days != next.retention_days
+            || old.max_items != next.max_items;
+        if storage_changed {
+            running.monitor = None;
+            self.cleanup = None;
+        }
+        let prepared = running.store.save_prepared(next.clone(), |directory| {
+            if !storage_changed {
+                return Ok(None);
             }
-            if let Err(restart) = self.restart_services(ctx) {
-                tracing::error!(%restart,"could not restart previous services");
+            let db = Database::open(directory)?;
+            let recent = Page::load(&db, "", Filter::All)?;
+            let total = db.count()?;
+            Ok(Some((db, recent, total)))
+        });
+        let prepared = match prepared {
+            Ok(value) => value,
+            Err(error) => {
+                drop(running);
+                self.restore_shortcuts(previous_shortcuts);
+                if autostart_changed
+                    && let Err(rollback) = system_settings::set_autostart(old.autostart)
+                {
+                    tracing::error!(%rollback,"could not restore autostart");
+                }
+                if storage_changed && let Err(restart) = self.restart_services(ctx, true, true) {
+                    tracing::error!(%restart,"could not restart previous services");
+                }
+                return Err(format!(
+                    "{}: {error}",
+                    self.tr("设置未保存", "Settings were not saved")
+                ));
             }
-            return Err(format!(
-                "{}: {error}",
-                self.tr("设置未保存", "Settings were not saved")
-            ));
+        };
+        if restart_monitor {
+            running.monitor = None;
         }
         running.config = next.clone();
         drop(running);
@@ -350,40 +381,47 @@ impl MainView {
             tray.sync(&self.config);
         }
         theme::apply(ctx, self.config.theme);
-        if storage_changed {
-            self.db = Database::open(&self.config.storage_dir).map_err(|error| {
+        if let Some((db, recent, total)) = prepared {
+            self.clear_previews();
+            self.search = None;
+            self.db = db;
+            while self.changes.try_recv().is_ok() {}
+            self.alternative = None;
+            self.recent = recent;
+            self.total = total;
+            self.refresh(true);
+        }
+        self.restart_services(ctx, restart_monitor, restart_cleanup)
+            .map_err(|error| {
                 format!(
                     "{}: {error}",
                     self.tr(
-                        "设置已保存，数据库重新打开失败",
-                        "Saved, but unable to reopen the database"
+                        "设置已保存，部分服务启动失败",
+                        "Saved, but a background service could not start"
                     )
                 )
             })?;
-        }
-        if storage_changed {
-            while self.changes.try_recv().is_ok() {}
-            self.alternative = None;
-            self.recent = Page::load(&self.db, "", Filter::All).map_err(|e| e.to_string())?;
-            self.total = self.db.count().map_err(|e| e.to_string())?;
-            self.refresh(true);
-        }
-        self.restart_services(ctx).map_err(|error| {
-            format!(
-                "{}: {error}",
-                self.tr(
-                    "设置已保存，部分服务启动失败",
-                    "Saved, but a background service could not start"
-                )
-            )
-        })?;
         self.status = Some(self.tr("设置已保存", "Settings saved").into());
         Ok(())
     }
 
-    fn restart_services(&mut self, ctx: &Context) -> crate::config::Result<()> {
-        self.start_cleanup(ctx)?;
-        self.restart_monitor(ctx)
+    fn restart_services(
+        &mut self,
+        ctx: &Context,
+        monitor: bool,
+        cleanup: bool,
+    ) -> crate::config::Result<()> {
+        let listener = if monitor {
+            self.restart_monitor(ctx)
+        } else {
+            Ok(())
+        };
+        if cleanup {
+            self.cleanup = None;
+            self.start_cleanup(ctx)?;
+            self.cleanup_on_first_frame = false;
+        }
+        listener
     }
 
     fn start_cleanup(&mut self, ctx: &Context) -> std::io::Result<()> {
@@ -570,12 +608,20 @@ impl MainView {
         }
     }
 
+    fn clear_previews(&mut self) {
+        self.full_preview = None;
+        self.hover_text = None;
+    }
+
     fn finish_history_session(&mut self) {
+        self.clear_previews();
         self.reset_history_filter();
+        if let Some(search) = &self.search {
+            search.release_reader();
+        }
         let before = self.recent.capacity();
         self.recent.shrink_to_head();
-        self.scroll_next = Some(0.0);
-        self.ensure_selection(0);
+        self.select_after_search(true);
         if self.recent.capacity() < before {
             tracing::info!(
                 before,
@@ -724,7 +770,9 @@ impl MainView {
                         page.remove(id);
                     }
                 }
-                RowAction::Preview => self.full_preview = self.db.content(id)?,
+                RowAction::Preview => {
+                    self.full_preview = self.db.content(id)?.map(FullPreview::new)
+                }
                 RowAction::Copy | RowAction::Insert => {
                     if let Some(stamp) = self.reuse(id, matches!(action, RowAction::Insert))? {
                         row.last_used_at = stamp;
@@ -751,7 +799,8 @@ impl MainView {
         let Some(text) = self.db.content(id)? else {
             return Ok(None);
         };
-        paste::copy(&text)?;
+        let write = paste::copy(&text)?;
+        drop(text);
         let stamp = self.db.touch(id)?;
         if insert && self.config.auto_paste {
             let pinned = crate::instance::is_pinned();
@@ -760,10 +809,13 @@ impl MainView {
             } else {
                 self.target
             };
-            if !paste::paste_to(target, pinned) {
+            if !paste::paste_to(target, pinned, &write) {
                 self.status = Some(
-                    self.tr("已复制，请按 Ctrl+V 粘贴", "Copied. Press Ctrl+V to paste.")
-                        .into(),
+                    self.tr(
+                        "自动粘贴已取消，请确认目标后重试",
+                        "Paste cancelled. Check the target and try again.",
+                    )
+                    .into(),
                 );
             } else if !pinned {
                 self.finish_history_session();
@@ -856,8 +908,6 @@ impl MainView {
         crate::instance::set_pinned(false);
         crate::instance::hide_own_window();
         self.settings = None;
-        self.full_preview = None;
-        self.hover_text = None;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
     }
     fn render(&mut self, ctx: &Context) {
@@ -1057,14 +1107,12 @@ impl MainView {
                 let gutter_extra = index_gutter_extra(self.total);
                 let rows = self.alternative.as_ref().unwrap_or(&self.recent).rows();
                 let list = area.show_rows(ui, ROW, rows.len(), |ui, range| {
-                    if self.visible != range {
-                        self.relative.labels.clear();
-                        self.visible = range.clone();
-                    }
+                    self.visible = range.clone();
                     self.relative.begin(self.config.language);
-                    self.relative
-                        .labels
-                        .retain(|id, _| rows[range.clone()].iter().any(|row| row.id == *id));
+                    // Keep adjacent rows warm without scanning every row for every label.
+                    if self.relative.labels.len() > range.len().saturating_mul(2) {
+                        self.relative.labels.clear();
+                    }
                     for index in range {
                         let row = &rows[index];
                         let chosen = self.selected == Some(row.id);
@@ -1100,7 +1148,7 @@ impl MainView {
                             .hover_content(id)
                             .ok()
                             .flatten()
-                            .map(|text| (id, text));
+                            .map(|text| (id, hover_snippet(text)));
                     }
                     if let Some((_, text)) = &self.hover_text {
                         paint_hover_preview(ctx, rect, list.inner_rect, text, &p);
@@ -1129,19 +1177,9 @@ impl MainView {
     }
 
     fn render_full_preview(&mut self, ctx: &Context) {
-        let Some(mut text) = self.full_preview.as_deref() else {
-            return;
-        };
-        let mut open = true;
-        egui::Window::new(self.tr("全文预览", "Full text"))
-            .open(&mut open)
-            .default_width(320.0)
-            .max_height((ctx.content_rect().height() - 70.0).max(100.0))
-            .vscroll(true)
-            .show(ctx, |ui| {
-                ui.add(TextEdit::multiline(&mut text).desired_width(f32::INFINITY));
-            });
-        if !open {
+        if let Some(preview) = &mut self.full_preview
+            && !preview.render(ctx, self.config.language)
+        {
             self.full_preview = None;
         }
     }
@@ -1178,6 +1216,7 @@ impl eframe::App for MainView {
             self.frame_installed = super::window_frame::install(self.config.show_title_bar);
         }
         self.remember_window(ctx);
+        let previously_visible = self.native_visible;
         self.tray_actions(ctx);
         let mut opening_key = None;
         while let Some(invocation) = self.hotkeys.as_ref().and_then(Hotkeys::next_invocation) {
@@ -1219,6 +1258,9 @@ impl eframe::App for MainView {
             } else if visible {
                 retry = Some(Instant::now() + Duration::from_millis(8));
             }
+        }
+        if visible && !previously_visible && !self.search_visible && self.filter == Filter::All {
+            self.select_after_search(true);
         }
         if self.trace_frames {
             tracing::info!(visible, "P4 UI update");
@@ -1485,6 +1527,18 @@ fn render_row(
     (hovered.then_some(content), action)
 }
 
+fn hover_snippet(mut text: String) -> String {
+    let end = text.floor_char_boundary(8192);
+    if end < text.len() {
+        text.truncate(end);
+        text.push('…');
+    }
+    if text.contains('\r') {
+        text = text.replace("\r\n", "\n").replace('\r', "\n");
+    }
+    text
+}
+
 fn wrap_hover_text(
     painter: &egui::Painter,
     text: &str,
@@ -1494,12 +1548,8 @@ fn wrap_hover_text(
 ) -> std::sync::Arc<egui::Galley> {
     // Shape only as much text as the hover card could show. The context menu opens
     // the original without this bound, including for very large clipboard entries.
-    let end = text.floor_char_boundary(8192);
-    let mut snippet = text[..end].replace("\r\n", "\n").replace('\r', "\n");
-    if end < text.len() {
-        snippet.push('…');
-    }
-    let mut job = egui::text::LayoutJob::simple(snippet, FontId::proportional(14.0), color, width);
+    let mut job =
+        egui::text::LayoutJob::simple(text.to_owned(), FontId::proportional(14.0), color, width);
     job.wrap.max_rows = rows;
     painter.layout_job(job)
 }
@@ -1673,7 +1723,10 @@ mod tests {
     #[test]
     #[ignore = "requires an interactive Windows desktop; registers only temporary Ctrl+Alt+F23/F24"]
     fn saving_unchanged_config_retries_an_unregistered_shortcut() {
-        assert_eq!(std::env::var("CLIPRUST_TEST_HOTKEY_RECOVERY").as_deref(), Ok("1"));
+        assert_eq!(
+            std::env::var("CLIPRUST_TEST_HOTKEY_RECOVERY").as_deref(),
+            Ok("1")
+        );
         let dir = tempfile::tempdir().unwrap();
         let config_dir = dir.path().join("config");
         let data = dir.path().join("db");
@@ -1847,6 +1900,25 @@ mod tests {
             max_ms
         );
         assert!(max_ms < 50.0, "input frame exceeded 50 ms");
+    }
+
+    #[test]
+    fn closing_history_releases_preview_and_reopening_selects_first_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let first = db.capture("first", "fixture").unwrap();
+        let newest = db.capture("second", "fixture").unwrap();
+        let cfg = Config::defaults(dir.path().to_path_buf());
+        let mut view = MainView::new(Store::system().unwrap(), cfg, db, None).unwrap();
+        view.selected = Some(first);
+        view.execute(first, RowAction::Preview);
+        view.hover_text = Some((first, "fixture".into()));
+        assert!(view.full_preview.is_some());
+        view.finish_history_session();
+        assert!(view.full_preview.is_none() && view.hover_text.is_none());
+        view.show_passive(&Context::default());
+        assert_eq!(view.selected, Some(newest));
+        assert_eq!(view.scroll_next, Some(0.0));
     }
 
     #[test]
@@ -2135,7 +2207,13 @@ mod tests {
         let text = "First line that must wrap at this width.\r\n下一行 🙂";
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::background());
-            let galley = wrap_hover_text(&painter, text, 130.0, 20, egui::Color32::WHITE);
+            let galley = wrap_hover_text(
+                &painter,
+                &hover_snippet(text.into()),
+                130.0,
+                20,
+                egui::Color32::WHITE,
+            );
             assert_eq!(
                 galley.job.text,
                 "First line that must wrap at this width.\n下一行 🙂"

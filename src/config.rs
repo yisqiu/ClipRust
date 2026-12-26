@@ -133,6 +133,18 @@ impl Config {
             self.plain_paste_hotkey = "Ctrl+Shift+V".into();
             warnings.push("plain_paste_hotkey was invalid; restored Ctrl+Shift+V".into());
         }
+        if crate::hotkey::Shortcut::parse(&self.hotkey)
+            == crate::hotkey::Shortcut::parse(&self.plain_paste_hotkey)
+        {
+            self.plain_paste_hotkey = if crate::hotkey::Shortcut::parse(&self.hotkey)
+                == crate::hotkey::Shortcut::parse("Ctrl+Shift+V")
+            {
+                "Ctrl+Shift+X".into()
+            } else {
+                "Ctrl+Shift+V".into()
+            };
+            warnings.push("duplicate plain_paste_hotkey corrected".into());
+        }
         let original = self.window;
         self.window.width = if original.width.is_finite() {
             original.width.clamp(320.0, 3840.0)
@@ -237,7 +249,16 @@ impl Store {
         Ok((config, recovered))
     }
 
-    pub fn save(&mut self, mut next: Config) -> Result<()> {
+    pub fn save(&mut self, next: Config) -> Result<()> {
+        self.save_prepared(next, |_| Ok(()))
+    }
+
+    // Open and check a migrated history before committing the new configuration.
+    pub fn save_prepared<T>(
+        &mut self,
+        mut next: Config,
+        prepare: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<T> {
         for warning in next.normalize(&self.default_dir) {
             tracing::warn!(%warning, "configuration value corrected");
         }
@@ -245,10 +266,11 @@ impl Store {
         if let Some(previous) = previous.filter(|active| active.storage_dir != next.storage_dir) {
             migrate_database(&previous.storage_dir, &next.storage_dir)?;
         }
+        let prepared = prepare(&next.storage_dir)?;
         let serialized = toml::to_string_pretty(&next)?;
         atomic_write(&self.file, serialized.as_bytes())?;
         self.current = Some(next);
-        Ok(())
+        Ok(prepared)
     }
 }
 
@@ -337,6 +359,35 @@ mod tests {
             (Theme::Dark, Language::Chinese, Window::default())
         );
         assert!(store.file.is_file());
+    }
+
+    #[test]
+    fn reserved_and_duplicate_shortcuts_are_repaired() {
+        let dir = Path::new("C:/data");
+        let mut cfg = Config::defaults(dir.to_path_buf());
+        cfg.hotkey = "ctrl+V".into();
+        cfg.plain_paste_hotkey = "Shift+Ctrl+x".into();
+        assert_eq!(cfg.normalize(dir).len(), 2);
+        assert_eq!(cfg.hotkey, "Ctrl+Shift+X");
+        assert_eq!(cfg.plain_paste_hotkey, "Ctrl+Shift+V");
+        cfg.hotkey = "Shift+Ctrl+V".into();
+        assert_eq!(cfg.normalize(dir).len(), 1);
+        assert_eq!(cfg.plain_paste_hotkey, "Ctrl+Shift+X");
+    }
+
+    #[test]
+    fn failed_preparation_does_not_switch_active_database() {
+        let (dir, mut store) = fixture();
+        let old = store.load().unwrap().0;
+        let bytes = fs::read(&store.file).unwrap();
+        let mut next = old.clone();
+        next.storage_dir = dir.path().join("new");
+        let result = store.save_prepared(next, |_| -> Result<()> {
+            Err(io::Error::other("injected open failure").into())
+        });
+        assert!(result.is_err());
+        assert_eq!(store.current.as_ref(), Some(&old));
+        assert_eq!(fs::read(&store.file).unwrap(), bytes);
     }
 
     #[test]
