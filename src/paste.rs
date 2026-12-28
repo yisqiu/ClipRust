@@ -24,7 +24,7 @@ use windows_sys::Win32::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
             KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VK_CONTROL, VK_LWIN,
-            VK_MENU, VK_RWIN, VK_SHIFT,
+            VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
         },
         WindowsAndMessaging::*,
     },
@@ -33,6 +33,7 @@ use windows_sys::Win32::{
 #[derive(Clone, Copy)]
 pub struct Target {
     window: isize,
+    focus: isize,
     pid: u32,
 }
 
@@ -56,6 +57,7 @@ pub fn previous_window() -> Option<Target> {
     }
     (pid != 0 && pid != std::process::id()).then_some(Target {
         window: window as isize,
+        focus: focus_for(window),
         pid,
     })
 }
@@ -148,7 +150,7 @@ fn only_plain_text() -> bool {
 }
 
 pub(crate) struct WriteMarker {
-    owner: HWND,
+    owner: isize,
     format: u32,
     token: u64,
     sequence: u32,
@@ -157,7 +159,9 @@ pub(crate) struct WriteMarker {
 impl WriteMarker {
     fn committed_sequence(&self) -> io::Result<Option<u32>> {
         let _clipboard = Clipboard::open(null_mut())?;
-        if clipboard_sequence() != self.sequence || unsafe { GetClipboardOwner() } != self.owner {
+        if clipboard_sequence() != self.sequence
+            || unsafe { GetClipboardOwner() } as isize != self.owner
+        {
             return Ok(None);
         }
         let handle = unsafe { GetClipboardData(self.format) };
@@ -203,7 +207,7 @@ fn copy_to(
     // CloseClipboard commits the write and can advance the sequence.
     drop(clipboard);
     Ok(WriteMarker {
-        owner,
+        owner: owner as isize,
         format,
         token,
         sequence: clipboard_sequence(),
@@ -367,70 +371,304 @@ fn read_plain_snapshot(trigger_sequence: u32) -> io::Result<Option<(String, u32)
         .map(|text| (text, clipboard_sequence())))
 }
 
-pub(crate) fn paste_to(target: Option<Target>, keep_open: bool, write: &WriteMarker) -> bool {
-    let Some(destination) = target else {
-        return false;
+// Store only handles and timing, never clipboard text or window titles.
+fn focus_for(window: HWND) -> isize {
+    let mut g = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
     };
-    let original_pid = destination.pid;
-    let target = destination.window as HWND;
-    let ours = instance::own_window();
-    let mut target_pid = 0;
-    unsafe {
-        GetWindowThreadProcessId(target, &mut target_pid);
+    if unsafe { GetGUIThreadInfo(0, &mut g) } != 0 && g.hwndActive == window {
+        g.hwndFocus as isize
+    } else {
+        0
     }
-    if ours.is_null()
-        || target_pid == 0
-        || target_pid != original_pid
-        || target_pid == std::process::id()
-    {
-        return false;
-    }
-    let foreground = unsafe { GetForegroundWindow() };
-    if foreground != target && foreground != ours {
-        return false;
-    }
-    unsafe {
-        if !keep_open {
-            ShowWindow(ours, SW_HIDE);
+}
+
+pub struct HistoryJob {
+    target: Target,
+    write: WriteMarker,
+    started: Instant,
+    ours: isize,
+    trigger: &'static str,
+    pinned: bool,
+}
+
+impl HistoryJob {
+    pub fn begin(
+        target: Option<Target>,
+        pinned: bool,
+        write: WriteMarker,
+        trigger: &'static str,
+    ) -> Option<Self> {
+        let Some(target) = target else {
+            crate::diagnostics::event(&format!("history_paste trigger={trigger} result=no_target"));
+            return None;
+        };
+        let ours = instance::own_window();
+        let foreground = unsafe { GetForegroundWindow() };
+        let hwnd = target.window as HWND;
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
         }
-        if foreground == ours {
-            SetForegroundWindow(target);
+        let reason = if ours.is_null() || pid == 0 || pid != target.pid || pid == std::process::id()
+        {
+            "invalid_target"
+        } else if foreground != ours && foreground != hwnd {
+            "foreground_changed"
+        } else {
+            "begin"
+        };
+        crate::diagnostics::event(&format!(
+            "history_paste trigger={trigger} pid={} pinned={pinned} focus_known={} result={reason}",
+            target.pid,
+            target.focus != 0
+        ));
+        if reason != "begin" {
+            return None;
+        }
+        let started = Instant::now();
+        unsafe {
+            if !pinned {
+                ShowWindow(ours, SW_HIDE);
+            }
+            // Restore the target's own input queue; never attach to another process.
+            if foreground == ours
+                && (GetForegroundWindow() == ours || GetForegroundWindow().is_null())
+            {
+                SetForegroundWindow(hwnd);
+            }
+        }
+        Some(Self {
+            target,
+            write,
+            started,
+            ours: ours as isize,
+            trigger,
+            pinned,
+        })
+    }
+
+    fn sample(&self) -> Sample {
+        let front = unsafe { GetForegroundWindow() };
+        let active = self.target.is_foreground();
+        let held = [
+            VK_CONTROL,
+            VK_SHIFT,
+            VK_MENU,
+            VK_LWIN,
+            VK_RWIN,
+            b'V' as u16,
+            VK_RETURN,
+        ]
+        .into_iter()
+        .any(|key| unsafe { GetAsyncKeyState(key as i32) } < 0);
+        Sample {
+            active,
+            other: !front.is_null()
+                && front as isize != self.ours
+                && front as isize != self.target.window,
+            focus: focus_for(self.target.window as HWND),
+            held,
+            current: self.write.sequence == clipboard_sequence()
+                && (self.pinned || !instance::is_own_window_visible()),
         }
     }
-    for _ in 0..8 {
-        if unsafe { GetForegroundWindow() } == target {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
+
+    pub fn run(self) {
+        let mut sent = 0;
+        let mut error = 0;
+        let mut gate = Gate::default();
+        let reason = loop {
+            let sample = self.sample();
+            match gate.check(
+                self.target.focus,
+                sample,
+                self.started.elapsed().as_millis(),
+            ) {
+                Step::Stop(why) => break why,
+                Step::Wait => {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Step::Ready => {}
+            }
+            // OpenClipboard may wait. Validate again after releasing it. No blind retries.
+            match self.write.committed_sequence() {
+                Ok(Some(_)) => (),
+                Ok(None) => break "clipboard_replaced",
+                Err(_) => break "clipboard_busy",
+            }
+            match gate.check(
+                self.target.focus,
+                self.sample(),
+                self.started.elapsed().as_millis(),
+            ) {
+                Step::Stop(why) => break why,
+                Step::Wait => continue,
+                Step::Ready => {}
+            }
+            (sent, error) = inject_ctrl_v();
+            break if sent == 4 {
+                "input_sent"
+            } else {
+                "send_failed"
+            };
+        };
+        let app = crate::monitor::executable_name(self.target.pid).unwrap_or_default();
+        crate::diagnostics::event(&format!(
+            "history_paste trigger={} pid={} app={app:?} elapsed_ms={} waited_keys={} waited_focus={} sent={sent}/4 win32={error} result={reason}",
+            self.trigger,
+            self.target.pid,
+            self.started.elapsed().as_millis(),
+            gate.keys,
+            gate.focus
+        ));
     }
-    if unsafe { GetForegroundWindow() } != target {
-        if !keep_open {
-            instance::reveal_own_window();
+}
+
+#[derive(Clone, Copy)]
+struct Sample {
+    active: bool,
+    other: bool,
+    focus: isize,
+    held: bool,
+    current: bool,
+}
+#[derive(Default)]
+struct Gate {
+    stable: Option<(isize, u128)>,
+    keys: bool,
+    focus: bool,
+}
+#[derive(Debug, PartialEq)]
+enum Step {
+    Stop(&'static str),
+    Wait,
+    Ready,
+}
+impl Gate {
+    fn check(&mut self, original: isize, s: Sample, ms: u128) -> Step {
+        if !s.current {
+            return Step::Stop("clipboard_changed_or_reopened");
         }
-        return false;
+        if s.other {
+            return Step::Stop("foreground_changed");
+        }
+        let wrong_focus = !s.active || s.focus == 0 || (original != 0 && original != s.focus);
+        self.keys |= s.held;
+        self.focus |= wrong_focus;
+        if ms >= 1500 {
+            return Step::Stop(if s.held {
+                "modifiers_timeout"
+            } else {
+                "target_timeout"
+            });
+        }
+        if wrong_focus || s.held {
+            self.stable = None;
+            if wrong_focus && ms >= 600 {
+                return Step::Stop(if !s.active {
+                    "foreground_timeout"
+                } else {
+                    "focus_timeout"
+                });
+            }
+            return Step::Wait;
+        }
+        match self.stable {
+            Some((f, t)) if f == s.focus && ms >= t + 30 => Step::Ready,
+            Some((f, _)) if f == s.focus => Step::Wait,
+            _ => {
+                self.stable = Some((s.focus, ms));
+                Step::Wait
+            }
+        }
     }
-    // Browser controls may receive their focus restoration after the top-level HWND activates.
-    thread::sleep(Duration::from_millis(75));
-    // Clipboard verification can wait for another reader. Recheck the destination
-    // HWND, its PID and the sequence after the lock has been released.
-    let verified = write.committed_sequence();
-    if !destination.is_foreground() {
-        tracing::warn!(target_pid, "auto-paste canceled after a foreground change");
-    } else if !matches!(verified, Ok(Some(sequence)) if sequence == clipboard_sequence()) {
-        tracing::warn!(
-            target_pid,
-            "auto-paste canceled: clipboard changed or unavailable"
+}
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    const OK: Sample = Sample {
+        active: true,
+        other: false,
+        focus: 21,
+        held: false,
+        current: true,
+    };
+    #[test]
+    fn slow_focus_and_held_modifiers_delay_injection() {
+        let mut g = Gate::default();
+        assert_eq!(
+            g.check(
+                21,
+                Sample {
+                    active: false,
+                    ..OK
+                },
+                125
+            ),
+            Step::Wait
         );
-    } else if send_ctrl_v() {
-        return true;
+        assert_eq!(g.check(21, Sample { focus: 0, ..OK }, 160), Step::Wait);
+        assert_eq!(g.check(21, Sample { held: true, ..OK }, 230), Step::Wait);
+        assert_eq!(g.check(21, OK, 270), Step::Wait);
+        assert_eq!(g.check(21, OK, 300), Step::Ready);
+        assert!(g.keys && g.focus);
     }
-    if !keep_open {
-        instance::reveal_own_window();
+    #[test]
+    fn changed_target_and_clipboard_cancel_even_when_ready() {
+        for (s, reason) in [
+            (Sample { other: true, ..OK }, "foreground_changed"),
+            (
+                Sample {
+                    current: false,
+                    ..OK
+                },
+                "clipboard_changed_or_reopened",
+            ),
+        ] {
+            let mut g = Gate::default();
+            g.check(21, OK, 0);
+            assert_eq!(g.check(21, OK, 40), Step::Ready);
+            assert_eq!(g.check(21, s, 41), Step::Stop(reason));
+        }
     }
-    false
+    #[test]
+    fn no_paste_into_wrong_edit_or_with_stuck_keys() {
+        let mut g = Gate::default();
+        assert_eq!(g.check(22, OK, 600), Step::Stop("focus_timeout"));
+        assert_eq!(
+            g.check(21, Sample { held: true, ..OK }, 1500),
+            Step::Stop("modifiers_timeout")
+        );
+        assert_eq!(
+            g.check(
+                21,
+                Sample {
+                    active: false,
+                    ..OK
+                },
+                610
+            ),
+            Step::Stop("foreground_timeout")
+        );
+    }
+    #[test]
+    fn dynamic_focus_must_stabilize() {
+        let mut g = Gate::default();
+        assert_eq!(g.check(0, OK, 0), Step::Wait);
+        let changed = Sample { focus: 22, ..OK };
+        assert_eq!(g.check(0, changed, 40), Step::Wait);
+        assert_eq!(g.check(0, changed, 65), Step::Wait);
+        assert_eq!(g.check(0, changed, 71), Step::Ready);
+    }
 }
 
 fn send_ctrl_v() -> bool {
+    inject_ctrl_v().0 == 4
+}
+fn inject_ctrl_v() -> (u32, i32) {
     let keys = [
         key(VK_CONTROL, 0),
         key(b'V' as u16, 0),
@@ -439,6 +677,9 @@ fn send_ctrl_v() -> bool {
     ];
     let sent = unsafe { SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32) };
     if sent != keys.len() as u32 {
+        let err = io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or_default();
         if sent != 0 {
             unsafe {
                 SendInput(
@@ -448,9 +689,9 @@ fn send_ctrl_v() -> bool {
                 );
             }
         }
-        return false;
+        return (sent, err);
     }
-    true
+    (sent, 0)
 }
 
 fn key(virtual_key: u16, flags: u32) -> INPUT {
@@ -532,7 +773,7 @@ pub(crate) mod tests {
         assert_eq!(marker.committed_sequence().unwrap(), None);
         marker.sequence = sequence;
         let owner = marker.owner;
-        marker.owner = null_mut();
+        marker.owner = 0;
         assert_eq!(marker.committed_sequence().unwrap(), None);
         marker.owner = owner;
         marker.token ^= 1;

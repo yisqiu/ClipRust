@@ -640,7 +640,7 @@ fn process_for_window(window: HWND) -> Option<u32> {
     (pid != 0).then_some(pid)
 }
 
-fn executable_name(pid: u32) -> Option<String> {
+pub(crate) fn executable_name(pid: u32) -> Option<String> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
         return None;

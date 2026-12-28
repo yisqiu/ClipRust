@@ -232,6 +232,7 @@ pub enum Invocation {
     Search(SearchKey),
 }
 enum PasteJob {
+    History(paste::HistoryJob),
     Plain(u16, paste::Target, u32),
     Event(&'static str),
 }
@@ -309,6 +310,7 @@ impl InputHooks {
 type Change = (Action, Option<Shortcut>, SyncSender<io::Result<()>>);
 
 pub struct Hotkeys {
+    paste: Sender<PasteJob>,
     tid: u32,
     commands: Sender<Change>,
     activated: Receiver<Invocation>,
@@ -316,17 +318,22 @@ pub struct Hotkeys {
     paste_thread: Option<JoinHandle<()>>,
 }
 impl Hotkeys {
+    pub fn submit(&self, job: paste::HistoryJob) -> bool {
+        self.paste.send(PasteJob::History(job)).is_ok()
+    }
     pub fn start(ctx: Context) -> io::Result<Self> {
         let (commands, command_rx) = mpsc::channel::<Change>();
         let (activations, activated) = mpsc::channel();
         let (ready, ready_rx) = mpsc::sync_channel(1);
         let (paste_tx, paste_rx) = mpsc::channel();
+        let paste = paste_tx.clone();
         let paste_thread =
             thread::Builder::new()
                 .name("cliprust-paste".into())
                 .spawn(move || {
                     while let Ok(job) = paste_rx.recv() {
                         match job {
+                            PasteJob::History(job) => job.run(),
                             PasteJob::Plain(trigger, target, sequence) => {
                                 paste::paste_plain(trigger, target, sequence)
                             }
@@ -453,6 +460,7 @@ impl Hotkeys {
             commands,
             activated,
             thread: Some(thread),
+            paste,
             paste_thread: Some(paste_thread),
         })
     }
@@ -526,6 +534,7 @@ mod tests {
             commands: mpsc::channel().0,
             activated,
             thread: None,
+            paste: mpsc::channel().0,
             paste_thread: None,
         };
         tx.send(Invocation::Show(None)).unwrap();

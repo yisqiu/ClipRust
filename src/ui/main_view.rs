@@ -47,6 +47,7 @@ enum RowAction {
     Copy,
     Preview,
     Insert,
+    Enter,
     Favorite,
     Pin,
     Delete,
@@ -773,8 +774,8 @@ impl MainView {
                 RowAction::Preview => {
                     self.full_preview = self.db.content(id)?.map(FullPreview::new)
                 }
-                RowAction::Copy | RowAction::Insert => {
-                    if let Some(stamp) = self.reuse(id, matches!(action, RowAction::Insert))? {
+                RowAction::Copy | RowAction::Insert | RowAction::Enter => {
+                    if let Some(stamp) = self.reuse(id, action)? {
                         row.last_used_at = stamp;
                         self.upsert_cache(row, true);
                     }
@@ -795,21 +796,47 @@ impl MainView {
         self.ensure_selection(old_index);
     }
 
-    fn reuse(&mut self, id: i64, insert: bool) -> crate::config::Result<Option<i64>> {
-        let Some(text) = self.db.content(id)? else {
+    fn reuse(&mut self, id: i64, action: RowAction) -> crate::config::Result<Option<i64>> {
+        let trigger = match action {
+            RowAction::Insert => "click",
+            RowAction::Enter => "enter",
+            _ => "copy",
+        };
+        crate::diagnostics::event(&format!("history_paste trigger={trigger} result=request"));
+        let Some(text) = self
+            .db
+            .content(id)
+            .inspect_err(|_| crate::diagnostics::event("history_paste result=read_error"))?
+        else {
+            crate::diagnostics::event("history_paste result=missing");
             return Ok(None);
         };
-        let write = paste::copy(&text)?;
+        let write = paste::copy(&text)
+            .inspect_err(|_| crate::diagnostics::event("history_paste result=copy_error"))?;
         drop(text);
-        let stamp = self.db.touch(id)?;
-        if insert && self.config.auto_paste {
+        let stamp = self
+            .db
+            .touch(id)
+            .inspect_err(|_| crate::diagnostics::event("history_paste result=touch_error"))?;
+        if !matches!(action, RowAction::Copy) && self.config.auto_paste {
             let pinned = crate::instance::is_pinned();
             let target = if pinned {
                 paste::previous_window().or(self.target)
             } else {
                 self.target
             };
-            if !paste::paste_to(target, pinned, &write) {
+            let queued =
+                paste::HistoryJob::begin(target, pinned, write, trigger).is_some_and(|job| {
+                    let ok = self.hotkeys.as_ref().is_some_and(|h| h.submit(job));
+                    if !ok {
+                        crate::diagnostics::event("history_paste result=worker_unavailable");
+                        if !pinned {
+                            crate::instance::reveal_own_window();
+                        }
+                    }
+                    ok
+                });
+            if !queued {
                 self.status = Some(
                     self.tr(
                         "自动粘贴已取消，请确认目标后重试",
@@ -821,6 +848,7 @@ impl MainView {
                 self.finish_history_session();
             }
         } else {
+            crate::diagnostics::event(&format!("history_paste trigger={trigger} result=copy_only"));
             self.status = Some(self.tr("已复制", "Copied").into());
         }
         Ok(Some(stamp))
@@ -889,7 +917,7 @@ impl MainView {
                         self.execute(
                             id,
                             match command {
-                                Command::Enter => RowAction::Insert,
+                                Command::Enter => RowAction::Enter,
                                 Command::Delete => RowAction::Delete,
                                 Command::Favorite => RowAction::Favorite,
                                 Command::Pin => RowAction::Pin,

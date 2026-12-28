@@ -66,3 +66,7 @@ cargo build --release --locked
 ```
 
 可执行文件位于 `target/release/cliprust.exe`。默认使用 OpenGL（glow）渲染，保留 Windows 无障碍访问；SQLite 随程序构建。需要 DX12 时可使用 `cargo build --release --locked --no-default-features --features renderer-wgpu,accesskit`。性能测量口径和实测见 [性能记录](docs/perf.md)。文本光标分层定位参考 [WinShun TextCaret](https://github.com/LingCore/WinShun/blob/23241fdfa6e6943f3c851322af8585f1f64bf560/src/app/platform/TextCaret.cpp) 的实现思路。
+
+### v0.2.17 历史粘贴诊断
+
+单击或回车后，由后台线程等待原应用及原输入焦点恢复、修饰键松开，再复验剪贴板并发送一次 Ctrl+V。若前台切换或剪贴板变化则取消，避免误贴。lifecycle.log 中 history_paste 记录触发方式、目标进程、等待状态、发送数量及结果；不写入剪贴板正文和窗口标题。input_sent 表示系统接收了按键，目标应用是否插入文字仍需实际确认。
