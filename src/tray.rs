@@ -42,6 +42,7 @@ const SHOW: usize = 1;
 const PAUSE: usize = 2;
 const SETTINGS: usize = 3;
 const EXIT: usize = 4;
+const ADMIN: usize = 5;
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 
 pub enum Action {
@@ -364,6 +365,10 @@ impl TrayWindow {
                             instance::summon_own_window();
                             Action::Settings
                         }
+                        ADMIN => {
+                            crate::admin::request();
+                            continue;
+                        }
                         EXIT => {
                             crate::diagnostics::event("tray_exit_requested");
                             Action::Quit
@@ -406,6 +411,11 @@ impl TrayWindow {
                     "Resume monitoring"
                 },
                 "Settings",
+                if paste::is_admin() {
+                    "Administrator mode active"
+                } else {
+                    "Restart as administrator…"
+                },
                 "Exit",
             ]
         } else {
@@ -417,17 +427,31 @@ impl TrayWindow {
                     "恢复监听"
                 },
                 "设置",
+                if paste::is_admin() {
+                    "管理员模式已开启"
+                } else {
+                    "重启为管理员模式…"
+                },
                 "退出",
             ]
         };
-        for (id, label) in [SHOW, PAUSE, SETTINGS, EXIT].into_iter().zip(labels) {
+        for (id, label) in [SHOW, PAUSE, SETTINGS, ADMIN, EXIT].into_iter().zip(labels) {
             if id == EXIT {
                 unsafe {
                     AppendMenuW(menu, MF_SEPARATOR, 0, null());
                 }
             }
             unsafe {
-                AppendMenuW(menu, MF_STRING, id, wide(label).as_ptr());
+                AppendMenuW(
+                    menu,
+                    if id == ADMIN && paste::is_admin() {
+                        MF_GRAYED
+                    } else {
+                        MF_STRING
+                    },
+                    id,
+                    wide(label).as_ptr(),
+                );
             }
         }
         let mut point = POINT::default();

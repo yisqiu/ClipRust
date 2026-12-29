@@ -67,6 +67,12 @@ cargo build --release --locked
 
 可执行文件位于 `target/release/cliprust.exe`。默认使用 OpenGL（glow）渲染，保留 Windows 无障碍访问；SQLite 随程序构建。需要 DX12 时可使用 `cargo build --release --locked --no-default-features --features renderer-wgpu,accesskit`。性能测量口径和实测见 [性能记录](docs/perf.md)。文本光标分层定位参考 [WinShun TextCaret](https://github.com/LingCore/WinShun/blob/23241fdfa6e6943f3c851322af8585f1f64bf560/src/app/platform/TextCaret.cpp) 的实现思路。
 
+### v0.2.19 管理员兼容模式
+
+默认以普通权限运行。管理员终端内无法粘贴时，可在托盘菜单或权限提示栏点击“重启为管理员模式…”，由 Windows 显示 UAC 授权。请使用同一用户授权。取消时保留原实例；同意后整个 ClipRust（包括剪贴板监听）以管理员权限运行至退出。无需此权限时从托盘退出，再正常启动。程序不会改写开机启动权限或其他软件的设置。
+
+授权后返回原输入框，重新唤出并选择条目；不重放上次内容。CC Desk Tunnel 等终端、浏览器、WPS 分别等待焦点稳定至少 90、50、80 ms，其他程序 30 ms。使用一次 Ctrl+V，目标或剪贴板变化时取消。目标需支持 Ctrl+V。日志记录 runtime_mode、profile 和发送结果，不保存按键内容。发送成功仅说明 Windows 已接收事件。
+
 ### v0.2.18 目标窗口权限提示
 
 唤出时检查目标进程权限。目标以管理员身份运行或拒绝权限查询时，显示提示并在 lifecycle.log 记录 paste_permission。AccessDenied 仅表示查询被拒绝，仍保留原有单次粘贴尝试。遇到点击只复制时，可手动 Ctrl+V；建议让目标程序和 ClipRust 都以普通权限启动。修改兼容性设置后需完全退出目标程序再重新启动。

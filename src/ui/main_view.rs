@@ -1058,6 +1058,16 @@ impl MainView {
                     ),
                 };
                 ui.colored_label(crate::theme::ACCENT, message);
+                if ui
+                    .small_button(self.tr("重启为管理员模式…", "Restart as administrator…"))
+                    .on_hover_text(self.tr(
+                        "仅本次运行，授权后请重新选择条目",
+                        "This session only. Select the item again after approval.",
+                    ))
+                    .clicked()
+                {
+                    crate::admin::request();
+                }
             });
         }
         if self.search_visible {

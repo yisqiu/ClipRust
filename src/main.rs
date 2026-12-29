@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod admin;
 mod config;
 pub mod db;
 mod diagnostics;
@@ -63,12 +64,18 @@ fn main() {
 }
 
 fn run() -> config::Result<()> {
+    admin::accept()?;
     let Some(_instance) = instance::Instance::acquire()? else {
         return Ok(());
     };
     let target = paste::previous_window();
     let mut store = config::Store::system()?;
     store.initialize_log()?;
+    diagnostics::event(if paste::is_admin() {
+        "runtime_mode=admin"
+    } else {
+        "runtime_mode=standard"
+    });
     let (config, recovered, database) = initialize_data(&mut store)?;
     if recovered {
         instance::show_warning(

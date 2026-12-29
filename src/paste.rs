@@ -110,10 +110,17 @@ fn permission_warnings_distinguish_denial_from_elevation() {
     assert_eq!(classify(Some(true), Ok(false)), None);
 }
 
+fn own_elevation() -> Option<bool> {
+    static OWN: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *OWN.get_or_init(|| elevated(std::process::id()).ok())
+}
+pub fn is_admin() -> bool {
+    own_elevation() == Some(true)
+}
+
 impl Target {
     pub fn warning(self) -> Option<PasteWarning> {
-        static OWN: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-        let own = *OWN.get_or_init(|| elevated(std::process::id()).ok());
+        let own = own_elevation();
         let warning = classify(own, elevated(self.pid));
         if let Some(kind) = warning {
             crate::diagnostics::event(&format!(
@@ -564,7 +571,12 @@ impl HistoryJob {
     pub fn run(self) {
         let mut sent = 0;
         let mut error = 0;
-        let mut gate = Gate::default();
+        let app = crate::monitor::executable_name(self.target.pid).unwrap_or_default();
+        let profile = Profile::for_app(&app);
+        let mut gate = Gate {
+            profile,
+            ..Default::default()
+        };
         let reason = loop {
             let sample = self.sample();
             match gate.check(
@@ -601,9 +613,9 @@ impl HistoryJob {
                 "send_failed"
             };
         };
-        let app = crate::monitor::executable_name(self.target.pid).unwrap_or_default();
+
         crate::diagnostics::event(&format!(
-            "history_paste trigger={} pid={} app={app:?} elapsed_ms={} waited_keys={} waited_focus={} sent={sent}/4 win32={error} result={reason}",
+            "history_paste trigger={} pid={} app={app:?} profile={profile:?} elapsed_ms={} waited_keys={} waited_focus={} sent={sent}/4 win32={error} result={reason}",
             self.trigger,
             self.target.pid,
             self.started.elapsed().as_millis(),
@@ -621,8 +633,40 @@ struct Sample {
     held: bool,
     current: bool,
 }
+// Keep a single Ctrl+V for supported terminals, including CC Desk Tunnel.
+// Wait for the renderer/editor to settle; never retry an unacknowledged paste.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Profile {
+    #[default]
+    Standard,
+    Terminal,
+    Browser,
+    Wps,
+}
+impl Profile {
+    fn for_app(app: &str) -> Self {
+        match app.to_ascii_lowercase().as_str() {
+            "cc desk tunnel.exe" | "windowsterminal.exe" | "conhost.exe" | "wezterm-gui.exe" => {
+                Self::Terminal
+            }
+            "chrome.exe" | "msedge.exe" | "firefox.exe" => Self::Browser,
+            "et.exe" | "wps.exe" | "wpp.exe" => Self::Wps,
+            _ => Self::Standard,
+        }
+    }
+    fn settle_ms(self) -> u128 {
+        match self {
+            Self::Standard => 30,
+            Self::Browser => 50,
+            Self::Wps => 80,
+            Self::Terminal => 90,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Gate {
+    profile: Profile,
     stable: Option<(isize, u128)>,
     keys: bool,
     focus: bool,
@@ -663,7 +707,7 @@ impl Gate {
             return Step::Wait;
         }
         match self.stable {
-            Some((f, t)) if f == s.focus && ms >= t + 30 => Step::Ready,
+            Some((f, t)) if f == s.focus && ms >= t + self.profile.settle_ms() => Step::Ready,
             Some((f, _)) if f == s.focus => Step::Wait,
             _ => {
                 self.stable = Some((s.focus, ms));
@@ -682,6 +726,39 @@ mod guard_tests {
         held: false,
         current: true,
     };
+    #[test]
+    fn target_specific_waits_recheck_focus_and_clipboard() {
+        for (app, delay) in [
+            ("CC Desk Tunnel.exe", 90),
+            ("WindowsTerminal.exe", 90),
+            ("Chrome.exe", 50),
+            ("ET.EXE", 80),
+            ("unknown", 30),
+        ] {
+            let mut g = Gate {
+                profile: Profile::for_app(app),
+                ..Default::default()
+            };
+            assert_eq!(g.check(21, OK, 0), Step::Wait);
+            assert_eq!(g.check(21, OK, delay - 1), Step::Wait);
+            assert_eq!(g.check(21, OK, delay), Step::Ready);
+            assert_eq!(
+                g.check(21, Sample { other: true, ..OK }, delay + 1),
+                Step::Stop("foreground_changed")
+            );
+            assert_eq!(
+                g.check(
+                    21,
+                    Sample {
+                        current: false,
+                        ..OK
+                    },
+                    delay + 2
+                ),
+                Step::Stop("clipboard_changed_or_reopened")
+            );
+        }
+    }
     #[test]
     fn slow_focus_and_held_modifiers_delay_injection() {
         let mut g = Gate::default();
