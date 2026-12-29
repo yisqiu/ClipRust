@@ -95,6 +95,7 @@ pub struct MainView {
     target: Option<paste::Target>,
     relative: RelativeTimes,
     trace_frames: bool,
+    paste_warning: Option<paste::PasteWarning>,
     status: Option<String>,
 }
 
@@ -157,6 +158,7 @@ impl MainView {
             target,
             relative: RelativeTimes::default(),
             trace_frames: std::env::var_os("CLIPRUST_PERF_FRAMES").is_some_and(|v| v == "1"),
+            paste_warning: target.and_then(paste::Target::warning),
             status: None,
         })
     }
@@ -227,6 +229,7 @@ impl MainView {
     }
 
     fn show_passive(&mut self, ctx: &Context) {
+        self.paste_warning = self.target.and_then(paste::Target::warning);
         // A fast re-open can arrive before egui observes the hidden frame.
         self.reset_history_filter();
         self.clear_previews();
@@ -1038,6 +1041,24 @@ impl MainView {
                     .is_some_and(|pos| toolbar.response.rect.contains(pos))
         }) {
             super::window_frame::toggle_width(crate::instance::own_window());
+        }
+        if self.config.auto_paste
+            && !crate::instance::is_pinned()
+            && let Some(warning) = self.paste_warning
+        {
+            TopBottomPanel::bottom("paste-rights").show(ctx, |ui| {
+                let message = match warning {
+                    paste::PasteWarning::Elevated => self.tr(
+                        "目标以管理员身份运行，建议复制后手动 Ctrl+V",
+                        "Elevated target. Copy and press Ctrl+V manually.",
+                    ),
+                    paste::PasteWarning::AccessDenied => self.tr(
+                        "目标权限受限，未上屏时请手动 Ctrl+V",
+                        "Target access restricted. If needed, press Ctrl+V manually.",
+                    ),
+                };
+                ui.colored_label(crate::theme::ACCENT, message);
+            });
         }
         if self.search_visible {
             TopBottomPanel::bottom("history-search")

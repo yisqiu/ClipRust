@@ -37,7 +37,93 @@ pub struct Target {
     pid: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteWarning {
+    Elevated,
+    AccessDenied,
+}
+
+fn elevated(pid: u32) -> io::Result<bool> {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
+        System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    // Query only, without attaching to the target or changing either token.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut token = null_mut();
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+        let err = io::Error::last_os_error();
+        CloseHandle(process);
+        if opened == 0 {
+            return Err(err);
+        }
+        let mut value = TOKEN_ELEVATION::default();
+        let mut len = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&raw mut value).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        );
+        let err = io::Error::last_os_error();
+        CloseHandle(token);
+        if ok == 0 {
+            Err(err)
+        } else {
+            Ok(value.TokenIsElevated != 0)
+        }
+    }
+}
+
+fn classify(own: Option<bool>, remote: io::Result<bool>) -> Option<PasteWarning> {
+    match (own, remote) {
+        (Some(false), Ok(true)) => Some(PasteWarning::Elevated),
+        (Some(false), Err(e)) if e.kind() == io::ErrorKind::PermissionDenied => {
+            Some(PasteWarning::AccessDenied)
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn permission_warnings_distinguish_denial_from_elevation() {
+    let own = elevated(std::process::id()).unwrap();
+    assert_eq!(classify(Some(own), Ok(own)), None);
+    assert_eq!(
+        classify(Some(false), Ok(true)),
+        Some(PasteWarning::Elevated)
+    );
+    assert_eq!(
+        classify(Some(false), Err(io::Error::from_raw_os_error(5))),
+        Some(PasteWarning::AccessDenied)
+    );
+    assert_eq!(
+        classify(Some(false), Err(io::Error::from_raw_os_error(87))),
+        None
+    );
+    assert_eq!(classify(Some(true), Ok(false)), None);
+}
+
 impl Target {
+    pub fn warning(self) -> Option<PasteWarning> {
+        static OWN: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let own = *OWN.get_or_init(|| elevated(std::process::id()).ok());
+        let warning = classify(own, elevated(self.pid));
+        if let Some(kind) = warning {
+            crate::diagnostics::event(&format!(
+                "paste_permission pid={} warning={kind:?}",
+                self.pid
+            ));
+        }
+        warning
+    }
+
     fn is_foreground(self) -> bool {
         let window = self.window as HWND;
         let mut pid = 0;
