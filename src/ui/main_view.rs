@@ -943,6 +943,7 @@ impl MainView {
     }
     fn render(&mut self, ctx: &Context) {
         let p = Palette::new(self.config.theme);
+        let mut focus_keyword = false;
         let toolbar = TopBottomPanel::top("history-toolbar")
             .frame(
                 Frame::new()
@@ -1012,8 +1013,14 @@ impl MainView {
                             self.open_settings();
                         }
                         let label = self.tr("搜索剪贴板", "Search clipboard");
-                        if toolbar_icon(ui, "\u{e721}", label, self.search_visible, true).clicked()
-                        {
+                        let search_button =
+                            toolbar_icon(ui, "\u{e721}", label, self.search_visible, true);
+                        #[cfg(test)]
+                        ctx.data_mut(|d| {
+                            d.insert_temp(Id::new("btn-test"), search_button.rect.center())
+                        });
+                        if search_button.clicked() {
+                            focus_keyword = true;
                             crate::instance::activate_for_input();
                             self.open_search(ctx);
                         }
@@ -1088,6 +1095,11 @@ impl MainView {
                                 .hint_text(hint)
                                 .font(FontId::proportional(14.0)),
                         );
+                        // A toolbar click is an outside click to TextEdit. Restore focus after it processes the pointer.
+                        if focus_keyword {
+                            response.request_focus();
+                            ctx.request_repaint();
+                        }
                         if response.clicked() && crate::instance::is_passive() {
                             crate::instance::activate_for_input();
                             response.request_focus();
@@ -1745,6 +1757,50 @@ mod tests {
         let _ = ctx.run(input, |ctx| view.commands(ctx));
         assert!(!view.rows()[0].favorite(), "stale result was modified");
         assert!(view.db.content(id).unwrap().is_some());
+    }
+
+    #[test]
+    fn search_button_focuses_keyword() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let mut v = MainView::new(
+            Store::system().unwrap(),
+            Config::defaults(dir.path().into()),
+            db,
+            None,
+        )
+        .unwrap();
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut frame = |events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(480., 560.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| v.render(ctx),
+            );
+        };
+        frame(vec![]);
+        frame(vec![]);
+        let pos = ctx
+            .data(|d| d.get_temp::<egui::Pos2>(Id::new("btn-test")))
+            .unwrap();
+        for pressed in [true, false] {
+            frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        assert!(ctx.memory(|m| m.has_focus(Id::new(SEARCH))));
+        frame(vec![egui::Event::Text("关键词abc".into())]);
+        assert_eq!(v.query, "关键词abc");
     }
 
     #[test]
